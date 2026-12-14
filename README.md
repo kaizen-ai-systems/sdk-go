@@ -4,8 +4,20 @@ Official Go SDK for [Kaizen AI Systems](https://www.kaizenaisystems.com).
 
 ## Installation
 
+The Go SDK is distributed as source from the public
+[`kaizen-ai-systems/sdk-go`](https://github.com/kaizen-ai-systems/sdk-go)
+repository; Go modules fetch it directly, so no separate package registry is
+involved:
+
 ```bash
 go get github.com/kaizen-ai-systems/sdk-go@latest
+```
+
+To build against a local checkout instead (for example, to use methods that
+have not reached a tagged public release yet), point your module at it:
+
+```bash
+go mod edit -replace github.com/kaizen-ai-systems/sdk-go=/path/to/sdk-go
 ```
 
 ## Quick Start
@@ -24,9 +36,10 @@ func main() {
     client := kaizen.NewClient(&kaizen.ClientConfig{APIKey: "your-api-key"})
 
     query, err := client.Akuma.Query(context.Background(), &kaizen.AkumaQueryRequest{
-        Dialect: kaizen.DialectPostgres,
-        Prompt:  "Top 10 customers by MRR last month",
-        Mode:    kaizen.ModeSQLAndResults,
+        Dialect:  kaizen.DialectPostgres,
+        Prompt:   "Top 10 customers by MRR last month",
+        Mode:     kaizen.ModeSQLAndResults,
+        SourceID: "src_123", // sql-and-results executes on a connected source
     })
     if err != nil {
         panic(err)
@@ -42,15 +55,20 @@ Persisted source APIs (`SetSchema`, `ListSources`, `CreateSource`, `SyncSource`,
 
 ```go
 resp, err := client.Akuma.Query(ctx, &kaizen.AkumaQueryRequest{
-    Dialect: kaizen.DialectPostgres,
-    Prompt:  "Show revenue by month for 2025",
-    Mode:    kaizen.ModeSQLAndResults,
+    Dialect:  kaizen.DialectPostgres,
+    Prompt:   "Show revenue by month for 2025",
+    Mode:     kaizen.ModeSQLAndResults,
+    SourceID: "src_123", // sql-and-results executes on a connected source
     Guardrails: &kaizen.Guardrails{
         ReadOnly:    true,
         AllowTables: []string{"orders", "customers"},
         MaxRows:     1000,
     },
 })
+if err != nil {
+    panic(err)
+}
+fmt.Println(resp.SQL, resp.Rows)
 
 _, err = client.Akuma.SetSchema(ctx, &kaizen.AkumaSchemaRequest{
     Name:    "Warehouse Manual Schema",
@@ -82,7 +100,7 @@ if err != nil {
     panic(err)
 }
 
-_, err = client.Akuma.CreateSource(ctx, &kaizen.AkumaCreateSourceRequest{
+created, err := client.Akuma.CreateSource(ctx, &kaizen.AkumaCreateSourceRequest{
     Name:             "Warehouse",
     Dialect:          kaizen.DialectPostgres,
     ConnectionString: "postgres://user:password@db.example.com:5432/app",
@@ -91,16 +109,160 @@ _, err = client.Akuma.CreateSource(ctx, &kaizen.AkumaCreateSourceRequest{
 if err != nil {
     panic(err)
 }
+createdSourceID := created.SourceID // create always returns the new source's id
+if createdSourceID == "" {
+    panic("CreateSource returned no SourceID")
+}
 
 sources, err := client.Akuma.ListSources(ctx)
 if err != nil {
     panic(err)
 }
-if len(sources.Sources) > 0 {
-    _, _ = client.Akuma.SyncSource(ctx, sources.Sources[0].ID)
-    _, _ = client.Akuma.DeleteSource(ctx, sources.Sources[0].ID)
+for _, source := range sources.Sources {
+    fmt.Println(source.ID, source.Name, source.Status)
+}
+if _, err := client.Akuma.SyncSource(ctx, createdSourceID); err != nil {
+    panic(err)
+}
+
+// Delete only the source you created, by its returned ID. Deleting a source
+// also removes its confirmed meanings, so never delete by list position.
+if _, err := client.Akuma.DeleteSource(ctx, createdSourceID); err != nil {
+    panic(err)
 }
 ```
+
+`Query` calls the legacy `POST /v1/akuma/query` endpoint. Use
+`QueryInteractive` (`POST /v1/akuma/queries/interactive`) for clarifications,
+provenance and Kai confirmed meanings, and branch on `Status`: `completed`,
+`needs_clarification` (answer with `ConsumeClarification`), `rejected`, or
+`abstained`. Treat any other status as not completed.
+
+### Kai v1: confirmed meanings (PostgreSQL)
+
+Kai lets a source owner confirm what a coded column means by naming the lookup
+table that decodes it. The routes are off unless the Kaizen API has confirmed
+meanings enabled (otherwise they return 404) and require a dashboard-created
+DB-backed API key. v1 covers PostgreSQL sources with full admission and at most
+100 tables. A lookup may hold at most 24 in-scope lookup rows: every row of the
+lookup table in the checked scope counts (the whole table when no scope is
+given), including rows with a null code or label.
+
+```go
+sourceID := "your-source-uuid"
+
+// 1. Check the decode against live data (read-only; nothing is confirmed yet).
+check, err := client.Akuma.CheckConfirmedDecode(ctx, sourceID, &kaizen.AkumaCheckConfirmedDecodeRequest{
+    SourceSchema: "public", SourceTable: "orders", SourceColumn: "status_code",
+    LookupSchema: "public", LookupTable: "order_statuses",
+    CodeColumn: "code", LabelColumn: "label",
+})
+if err != nil {
+    panic(err)
+}
+if check.Verdict != kaizen.AkumaConfirmedDecodeVerdictDataCompatible {
+    fmt.Println(check.Verdict, check.Reason, check.FailedCheck) // nothing was staged
+    return
+}
+
+// 2. Show the source owner the preview AND every warning. DataCompatible is
+//    not approval: warnings can report competing meanings for this column.
+fmt.Println(check.Preview.CodeToMeaning)
+for _, warning := range check.Warnings {
+    fmt.Println(warning.Code, warning.AlternateLabelColumns, warning.CompetingScopeCount)
+}
+
+// 3. Confirm only on the owner's explicit sign-off after that review, within
+//    15 minutes of the Check.
+ownerApproved := false // set from the owner's decision, never from the verdict
+if ownerApproved {
+    // Generate ONE key for this approved confirmation, before the first
+    // attempt (crypto/rand and encoding/hex here; any UUID generator works).
+    // Every retry resends this same key with the identical request; a new
+    // confirmation gets a fresh key.
+    keyBytes := make([]byte, 16)
+    if _, err := rand.Read(keyBytes); err != nil {
+        panic(err)
+    }
+    idempotencyKey := hex.EncodeToString(keyBytes)
+    confirmed, err := client.Akuma.ConfirmConfirmedDecode(ctx, sourceID, &kaizen.AkumaConfirmConfirmedDecodeRequest{
+        VerificationID:        check.VerificationID,
+        ExpectedActiveVersion: *check.ExpectedActiveVersion,
+        IdempotencyKey:        idempotencyKey,
+    })
+    if err != nil {
+        panic(err)
+    }
+    fmt.Println(confirmed.ConfirmedDecode.ID, confirmed.ConfirmedDecode.Version)
+}
+
+// 4. Interactive sql-and-results answers can now use confirmed meanings.
+answer, err := client.Akuma.QueryInteractive(ctx, &kaizen.AkumaInteractiveQueryRequest{
+    Dialect:  kaizen.DialectPostgres,
+    Prompt:   "Orders by status last month",
+    Mode:     kaizen.ModeSQLAndResults,
+    SourceID: sourceID,
+})
+if err != nil {
+    panic(err)
+}
+fmt.Println(answer.Status, answer.ConfirmedSemantics, answer.DriftedSemantics)
+
+// List the source's active and drifted confirmed meanings.
+listing, err := client.Akuma.ListConfirmedDecodes(ctx, sourceID)
+if err != nil {
+    panic(err)
+}
+for _, decode := range listing.Active {
+    fmt.Println(decode.ID, decode.Version, decode.Target.SourceColumn)
+}
+for _, drift := range listing.Drifted {
+    fmt.Println(drift.ID, drift.Reason)
+}
+```
+
+`DataCompatible` means the lookup table fits the live data; it does not mean
+the meaning is the right one. Its `Warnings` can name other label columns that
+also decode the column and count competing scopes (`rival_scan_passing`), or
+report that the competing-meaning scan did not finish (`rival_scan_incomplete`,
+`rival_scan_policy_skipped`). Show the owner the preview and every warning, and
+call `ConfirmConfirmedDecode` only on their explicit approval.
+
+Generate one `IdempotencyKey` per approved confirmation, before the first
+attempt. Reuse the same key and an identical request body on every retry of
+that confirmation (a same-key, same-body replay returns the original
+confirmation with `Replayed` set); generate a fresh key for each new
+confirmation.
+
+To revoke, target one decode the owner selected. Revocation ends that version
+and scrubs its stored values; to use the meaning again, run Check and Confirm
+again.
+
+```go
+decodeIDToRevoke := "decode-id-the-owner-selected"
+
+current, err := client.Akuma.ListConfirmedDecodes(ctx, sourceID)
+if err != nil {
+    panic(err)
+}
+for _, decode := range current.Active {
+    if decode.ID != decodeIDToRevoke {
+        continue
+    }
+    _, err := client.Akuma.RevokeConfirmedDecode(ctx, sourceID, decode.ID,
+        &kaizen.AkumaRevokeConfirmedDecodeRequest{ExpectedActiveVersion: decode.Version})
+    if err != nil {
+        panic(err)
+    }
+    break
+}
+```
+
+Route errors are returned as `*kaizen.KaizenError`, except HTTP 401
+(`*kaizen.AuthError`) and HTTP 429 (`*kaizen.RateLimitError`), which have their
+own concrete types that embed `KaizenError`. Read the server's `code` from the
+error's `Data` (for example `verification_expired` or `version_conflict`), not
+from its `Code` field.
 
 ## Enzan (GPU Cost)
 
@@ -134,6 +296,35 @@ for _, row := range pricing {
 }
 ```
 
+### Live GPU offer search
+
+`SearchPricing` calls `POST /v1/enzan/pricing/search` and returns active live
+GPU offers ranked deterministically by the server. Rates and cluster sizes are
+per buyable instance; a `GPUType` ending in `-<count>x` is GPUs per instance.
+
+```go
+maxRate, limit := 40.0, 10
+search, err := client.Enzan.SearchPricing(ctx, &kaizen.EnzanPricingSearchRequest{
+    EnzanLiveOfferFilter: kaizen.EnzanLiveOfferFilter{
+        GPUTypes:       []string{"h100"}, // a family matches every h100 shape
+        MinClusterSize: 2,                // buyable instances, not GPUs
+        MaxHourlyRate:  &maxRate,         // USD per instance-hour
+    },
+    RankingMode: kaizen.EnzanPricingRankCheapest,
+    Limit:       &limit, // 1-100; nil means 20
+})
+if err != nil {
+    panic(err)
+}
+fmt.Println(search.Freshness, search.SourceMix)
+for _, offer := range search.Results {
+    fmt.Println(offer.Provider, offer.GPUType, offer.HourlyRateUSD, offer.Freshness, offer.Reasons)
+}
+```
+
+`EnzanPricingRankCheapestUnderAnchor` requires `AnchorRateUSD`, and
+`EnzanPricingRankBestTrainingFit` returns only training-ready offers.
+
 ## Sozo (Synthetic Data)
 
 ```go
@@ -147,7 +338,38 @@ if err != nil {
 
 csvOutput, _ := data.ToCSV()
 fmt.Println(csvOutput)
+
+// Custom schema with a reproducible seed.
+seed := 0 // an explicit 0 is a seed too
+custom, err := client.Sozo.Generate(ctx, &kaizen.SozoGenerateRequest{
+    Records: 500,
+    Schema: map[string]string{
+        "id":      "uuid4",
+        "company": "company",
+        "plan":    "choice:free,pro,enterprise:0.6,0.3,0.1",
+        "mrr":     "float:0-500",
+    },
+    Correlations: map[string]kaizen.CorrelationType{"plan:mrr": kaizen.CorrelationPositive},
+    Seed:         &seed,
+})
+if err != nil {
+    panic(err)
+}
+fmt.Println(len(custom.Rows))
 ```
+
+`Seed` is a pointer: a non-nil `Seed`, including a pointer to `0`, makes the
+generation reproducible (the same seed, schema, records and correlations return
+the same columns and rows). A nil `Seed` is omitted from the request and the
+server draws a fresh `crypto/rand` seed on each request, so unseeded output is
+not reproducible. Datetime values are relative to the request time.
+
+Schema DSL tokens: `uuid4`, `email`, `name`, `company`,
+`choice:a,b,c` (optionally weighted, `choice:a,b,c:0.5,0.3,0.2`),
+`float:0-500`, `int:1-100` (signed bounds such as `int:-10--1`),
+`boolean:0.18`, `datetime:past-2y` (`d`, `m` = 30 days, `y` = 365 days) and
+`string:10` (length 0–4,096). The server enforces request limits (1–100,000
+records, at most 256 columns and 64 correlations); invalid specs return HTTP 400.
 
 ## Error Handling
 

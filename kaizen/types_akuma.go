@@ -75,6 +75,14 @@ const (
 	AkumaInteractiveQueryStatusCompleted          AkumaInteractiveQueryStatus = "completed"
 	AkumaInteractiveQueryStatusRejected           AkumaInteractiveQueryStatus = "rejected"
 	AkumaInteractiveQueryStatusNeedsClarification AkumaInteractiveQueryStatus = "needs_clarification"
+	// AkumaInteractiveQueryStatusAbstained (Kai v1, only when confirmed lookup
+	// decodes were enabled when the query executed; a clarification replay can
+	// return it later) withholds an answer that depended on a confirmed meaning
+	// the server could not prove: no Result, Clarification or Provenance, with
+	// ConfirmedSemantics empty and DriftedSemantics set. Its only Result is an
+	// oversized clarification replay's placeholder: exactly an empty SQL and
+	// non-empty Warnings.
+	AkumaInteractiveQueryStatusAbstained AkumaInteractiveQueryStatus = "abstained"
 )
 
 // AkumaClarificationOption is one disambiguation choice presented in a
@@ -108,7 +116,31 @@ type AkumaInteractiveQueryResponse struct {
 	Result        *AkumaQueryResponse         `json:"result,omitempty"`
 	Clarification *AkumaClarification         `json:"clarification,omitempty"`
 	Provenance    *AkumaProvenance            `json:"provenance,omitempty"`
-	RawResponse   map[string]json.RawMessage  `json:"-"`
+	// ConfirmedSemantics and DriftedSemantics are set, possibly empty, on
+	// completed, rejected and abstained envelopes executed while confirmed
+	// lookup decodes were enabled, and nil when the server omits them.
+	ConfirmedSemantics []AkumaConfirmedSemantic    `json:"confirmedSemantics,omitempty"`
+	DriftedSemantics   []AkumaConfirmedDecodeDrift `json:"driftedSemantics,omitempty"`
+	RawResponse        map[string]json.RawMessage  `json:"-"`
+}
+
+// MarshalJSON keeps a present-but-empty confirmed-decode array as [] so a
+// re-encoded enabled response is not mistaken for a flag-off one; a nil
+// array stays omitted.
+func (r AkumaInteractiveQueryResponse) MarshalJSON() ([]byte, error) {
+	type plain AkumaInteractiveQueryResponse
+	out := struct {
+		plain
+		ConfirmedSemantics *[]AkumaConfirmedSemantic    `json:"confirmedSemantics,omitempty"`
+		DriftedSemantics   *[]AkumaConfirmedDecodeDrift `json:"driftedSemantics,omitempty"`
+	}{plain: plain(r)}
+	if r.ConfirmedSemantics != nil {
+		out.ConfirmedSemantics = &r.ConfirmedSemantics
+	}
+	if r.DriftedSemantics != nil {
+		out.DriftedSemantics = &r.DriftedSemantics
+	}
+	return json.Marshal(out)
 }
 
 // AkumaProvenanceFidelity reports how the provenance facts were derived. The
@@ -405,6 +437,208 @@ type AkumaForgetMetricDefinitionResponse struct {
 // AkumaMetricCodeError describes only documented metric non-2xx payloads.
 // Transport errors retain this code in KaizenError.Data, never KaizenError.Code.
 type AkumaMetricCodeError struct {
+	Error     string `json:"error"`
+	Code      string `json:"code"`
+	RequestID string `json:"request_id"`
+}
+
+// AkumaConfirmedSemantic is one confirmed decode whose every meaning-dependent
+// use the final executed SQL was proven to apply. It is value-free.
+type AkumaConfirmedSemantic struct {
+	ID                    string `json:"id"`
+	Version               int    `json:"version"`
+	SourceSchema          string `json:"sourceSchema"`
+	SourceTable           string `json:"sourceTable"`
+	SourceColumn          string `json:"sourceColumn"`
+	ProofKind             string `json:"proofKind"`
+	ConfirmedBy           string `json:"confirmedBy"`
+	ConfirmedAt           string `json:"confirmedAt"`
+	PromotionRecordDigest string `json:"promotionRecordDigest"`
+}
+
+// AkumaConfirmedDecodeColumn is a confirmed physical source column.
+type AkumaConfirmedDecodeColumn struct {
+	SourceSchema string `json:"sourceSchema"`
+	SourceTable  string `json:"sourceTable"`
+	SourceColumn string `json:"sourceColumn"`
+}
+
+// AkumaConfirmedDecodeDrift is a confirmed decode that was not used, with a
+// fixed, value-free Reason. ID is empty when the stored row was unreadable;
+// Version and Target are set only once the row authenticated them. Handle
+// unknown reasons generically.
+type AkumaConfirmedDecodeDrift struct {
+	ID      string                      `json:"id,omitempty"`
+	Version *int                        `json:"version,omitempty"`
+	Target  *AkumaConfirmedDecodeColumn `json:"target,omitempty"`
+	Reason  string                      `json:"reason"`
+}
+
+// AkumaConfirmedDecodeTarget is a catalog-verified binding of a source column
+// to its lookup table. ScopeColumn is empty for a scopeless lookup.
+type AkumaConfirmedDecodeTarget struct {
+	SourceSchema string `json:"sourceSchema"`
+	SourceTable  string `json:"sourceTable"`
+	SourceColumn string `json:"sourceColumn"`
+	LookupSchema string `json:"lookupSchema"`
+	LookupTable  string `json:"lookupTable"`
+	CodeColumn   string `json:"codeColumn"`
+	LabelColumn  string `json:"labelColumn"`
+	ScopeColumn  string `json:"scopeColumn,omitempty"`
+}
+
+// AkumaConfirmedDecodeSelection carries the owner's confirmed meanings.
+// CategoryOrScope is nil for a scopeless lookup.
+type AkumaConfirmedDecodeSelection struct {
+	CategoryOrScope *string           `json:"categoryOrScope"`
+	CodeToMeaning   map[string]string `json:"codeToMeaning"`
+}
+
+// AkumaConfirmedDecodeDigests are the value-free digests of a decode.
+// PromotionRecordDigest is set once confirmed; LookupDataSHA256 on a
+// DataCompatible Check and on active decodes.
+type AkumaConfirmedDecodeDigests struct {
+	EvidenceDigest          string `json:"evidenceDigest"`
+	ProposalDigest          string `json:"proposalDigest"`
+	VerificationDigest      string `json:"verificationDigest"`
+	PromotionRecordDigest   string `json:"promotionRecordDigest,omitempty"`
+	ObjectSchemaFingerprint string `json:"objectSchemaFingerprint"`
+	TargetBindingDigest     string `json:"targetBindingDigest"`
+	LookupDataSHA256        string `json:"lookupDataSha256,omitempty"`
+}
+
+// AkumaConfirmedDecodeCheck is one value-free verifier check.
+type AkumaConfirmedDecodeCheck struct {
+	Name      string `json:"name"`
+	Outcome   string `json:"outcome"`
+	Reason    string `json:"reason"`
+	Truncated bool   `json:"truncated"`
+}
+
+// AkumaConfirmedDecodeWarning is an advisory, value-free Check warning.
+type AkumaConfirmedDecodeWarning struct {
+	Code                  string   `json:"code"`
+	AlternateLabelColumns []string `json:"alternateLabelColumns,omitempty"`
+	CompetingScopeCount   int      `json:"competingScopeCount,omitempty"`
+}
+
+// AkumaCheckConfirmedDecodeRequest names a source column and the lookup table
+// that decodes it. Every identifier is one unqualified catalog name.
+type AkumaCheckConfirmedDecodeRequest struct {
+	SourceSchema    string      `json:"sourceSchema"`
+	SourceTable     string      `json:"sourceTable"`
+	SourceColumn    string      `json:"sourceColumn"`
+	LookupSchema    string      `json:"lookupSchema"`
+	LookupTable     string      `json:"lookupTable"`
+	CodeColumn      string      `json:"codeColumn"`
+	LabelColumn     string      `json:"labelColumn"`
+	ScopeColumn     string      `json:"scopeColumn,omitempty"`
+	CategoryOrScope *string     `json:"categoryOrScope,omitempty"`
+	Guardrails      *Guardrails `json:"guardrails,omitempty"`
+}
+
+// Check verdicts. Only DataCompatible stages a confirmable verification.
+const (
+	AkumaConfirmedDecodeVerdictDataCompatible = "DataCompatible"
+	AkumaConfirmedDecodeVerdictContradicted   = "Contradicted"
+	AkumaConfirmedDecodeVerdictInconclusive   = "Inconclusive"
+)
+
+// AkumaCheckConfirmedDecodeResponse is a Check verdict. A DataCompatible
+// verdict sets VerificationID, ExpiresAt, ExpectedActiveVersion (0 when the
+// column has no active decode), Target, Preview, Warnings (non-nil), Checks
+// and Digests; Contradicted and Inconclusive set Reason, FailedCheck
+// (possibly empty), Checks and, when the named columns resolved, Target.
+type AkumaCheckConfirmedDecodeResponse struct {
+	Verdict               string                         `json:"verdict"`
+	VerificationID        string                         `json:"verificationId,omitempty"`
+	ExpiresAt             string                         `json:"expiresAt,omitempty"`
+	ExpectedActiveVersion *int                           `json:"expectedActiveVersion,omitempty"`
+	Target                *AkumaConfirmedDecodeTarget    `json:"target,omitempty"`
+	Preview               *AkumaConfirmedDecodeSelection `json:"preview,omitempty"`
+	Warnings              []AkumaConfirmedDecodeWarning  `json:"warnings,omitempty"`
+	Checks                []AkumaConfirmedDecodeCheck    `json:"checks"`
+	Digests               *AkumaConfirmedDecodeDigests   `json:"digests,omitempty"`
+	Reason                string                         `json:"reason,omitempty"`
+	FailedCheck           string                         `json:"failedCheck,omitempty"`
+}
+
+// MarshalJSON re-encodes the verdict's wire shape: a non-nil Warnings (even
+// empty) is emitted, and a refusal always carries failedCheck, even empty.
+func (r AkumaCheckConfirmedDecodeResponse) MarshalJSON() ([]byte, error) {
+	type plain AkumaCheckConfirmedDecodeResponse
+	out := struct {
+		plain
+		Warnings    *[]AkumaConfirmedDecodeWarning `json:"warnings,omitempty"`
+		FailedCheck *string                        `json:"failedCheck,omitempty"`
+	}{plain: plain(r)}
+	if r.Warnings != nil {
+		out.Warnings = &r.Warnings
+	}
+	if r.FailedCheck != "" || r.Verdict == AkumaConfirmedDecodeVerdictContradicted || r.Verdict == AkumaConfirmedDecodeVerdictInconclusive {
+		out.FailedCheck = &r.FailedCheck
+	}
+	return json.Marshal(out)
+}
+
+// AkumaConfirmConfirmedDecodeRequest confirms a DataCompatible Check.
+// ExpectedActiveVersion is the Check's (0 when the column had none) and is
+// always sent. IdempotencyKey is required and sent only as the
+// Idempotency-Key header.
+type AkumaConfirmConfirmedDecodeRequest struct {
+	VerificationID        string `json:"verificationId"`
+	ExpectedActiveVersion int    `json:"expectedActiveVersion"`
+	IdempotencyKey        string `json:"-"`
+}
+
+// AkumaRevokeConfirmedDecodeRequest revokes the active version
+// ExpectedActiveVersion (at least 1).
+type AkumaRevokeConfirmedDecodeRequest struct {
+	ExpectedActiveVersion int `json:"expectedActiveVersion"`
+}
+
+// AkumaConfirmedDecodeSummary is the value-free record of one confirmed
+// decode version. Replayed is true on a same-key Confirm replay (HTTP 200).
+type AkumaConfirmedDecodeSummary struct {
+	ID                string                      `json:"id"`
+	SourceID          string                      `json:"sourceId"`
+	Version           int                         `json:"version"`
+	SupersededVersion *int                        `json:"supersededVersion"`
+	State             string                      `json:"state"`
+	Replayed          bool                        `json:"replayed"`
+	Target            AkumaConfirmedDecodeColumn  `json:"target"`
+	ConfirmedAt       string                      `json:"confirmedAt"`
+	EndedAt           string                      `json:"endedAt,omitempty"`
+	EndReason         string                      `json:"endReason,omitempty"`
+	Digests           AkumaConfirmedDecodeDigests `json:"digests"`
+}
+
+// AkumaConfirmedDecodeMutationResponse is the Confirm and Revoke body.
+type AkumaConfirmedDecodeMutationResponse struct {
+	ConfirmedDecode AkumaConfirmedDecodeSummary `json:"confirmedDecode"`
+}
+
+// AkumaActiveConfirmedDecode is one verified active decode, with the owner's
+// confirmed meanings.
+type AkumaActiveConfirmedDecode struct {
+	ID          string                        `json:"id"`
+	Version     int                           `json:"version"`
+	ConfirmedAt string                        `json:"confirmedAt"`
+	Target      AkumaConfirmedDecodeTarget    `json:"target"`
+	Selection   AkumaConfirmedDecodeSelection `json:"selection"`
+	Digests     AkumaConfirmedDecodeDigests   `json:"digests"`
+}
+
+// AkumaListConfirmedDecodesResponse lists a source's active and drifted
+// decodes; both slices are non-nil.
+type AkumaListConfirmedDecodesResponse struct {
+	Active  []AkumaActiveConfirmedDecode `json:"active"`
+	Drifted []AkumaConfirmedDecodeDrift  `json:"drifted"`
+}
+
+// AkumaConfirmedDecodeCodeError describes confirmed-decode non-2xx payloads.
+// Transport errors retain the code in KaizenError.Data, never KaizenError.Code.
+type AkumaConfirmedDecodeCodeError struct {
 	Error     string `json:"error"`
 	Code      string `json:"code"`
 	RequestID string `json:"request_id"`

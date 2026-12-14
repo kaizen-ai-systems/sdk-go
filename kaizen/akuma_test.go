@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -977,4 +979,622 @@ func TestAkumaMetricCodesStayInTransportData(t *testing.T) {
 			}
 		})
 	}
+}
+
+func akumaInteractiveFixture(t *testing.T, body string) (*AkumaInteractiveQueryResponse, error) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	client := NewClient(&ClientConfig{BaseURL: server.URL, APIKey: "test"})
+	return client.Akuma.QueryInteractive(context.Background(), &AkumaQueryRequest{Dialect: DialectPostgres, Prompt: "x", Mode: ModeSQLAndResults})
+}
+
+func TestAkumaClientQueryInteractiveAbstained(t *testing.T) {
+	resp, err := akumaInteractiveFixture(t, `{"status":"abstained","metric":{"applied":false,"reason":"skipped_by_user","term":"order total"},"confirmedSemantics":[],"driftedSemantics":[{"id":"d1","version":2,"target":{"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code"},"reason":"lookup_data_drifted"},{"id":"d2","reason":"mac_invalid"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != AkumaInteractiveQueryStatusAbstained || resp.Result != nil || resp.Clarification != nil || resp.Provenance != nil {
+		t.Fatalf("abstained=%#v", resp)
+	}
+	if resp.Metric == nil || resp.Metric.Reason != "skipped_by_user" {
+		t.Fatalf("abstained metric not parsed: %#v", resp.Metric)
+	}
+	if resp.ConfirmedSemantics == nil || len(resp.ConfirmedSemantics) != 0 {
+		t.Fatalf("confirmedSemantics must be a present empty slice: %#v", resp.ConfirmedSemantics)
+	}
+	two := 2
+	want := []AkumaConfirmedDecodeDrift{
+		{ID: "d1", Version: &two, Target: &AkumaConfirmedDecodeColumn{SourceSchema: "public", SourceTable: "orders", SourceColumn: "status_code"}, Reason: "lookup_data_drifted"},
+		{ID: "d2", Reason: "mac_invalid"},
+	}
+	if !reflect.DeepEqual(resp.DriftedSemantics, want) {
+		t.Fatalf("drifted=%#v", resp.DriftedSemantics)
+	}
+	if resp.RawResponse["driftedSemantics"] == nil {
+		t.Fatal("raw driftedSemantics missing")
+	}
+}
+
+func TestAkumaClientQueryInteractiveParsesConfirmedSemantics(t *testing.T) {
+	resp, err := akumaInteractiveFixture(t, `{"status":"completed","result":{"sql":"SELECT 1"},"confirmedSemantics":[{"id":"c1","version":3,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","proofKind":"proven_join","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}],"driftedSemantics":[{"reason":"row_unreadable"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []AkumaConfirmedSemantic{{ID: "c1", Version: 3, SourceSchema: "public", SourceTable: "orders", SourceColumn: "status_code",
+		ProofKind: "proven_join", ConfirmedBy: "u1", ConfirmedAt: "2026-12-01T00:00:00Z", PromotionRecordDigest: "sha256:p"}}
+	if !reflect.DeepEqual(resp.ConfirmedSemantics, want) {
+		t.Fatalf("confirmed=%#v", resp.ConfirmedSemantics)
+	}
+	if len(resp.DriftedSemantics) != 1 || resp.DriftedSemantics[0].ID != "" || resp.DriftedSemantics[0].Version != nil || resp.DriftedSemantics[0].Reason != "row_unreadable" {
+		t.Fatalf("drifted=%#v", resp.DriftedSemantics)
+	}
+
+	// Feature off: both arrays are omitted and stay nil.
+	off, err := akumaInteractiveFixture(t, `{"status":"rejected","result":{"sql":"","error":"refused"}}`)
+	if err != nil || off.ConfirmedSemantics != nil || off.DriftedSemantics != nil {
+		t.Fatalf("flag-off=%#v err=%v", off, err)
+	}
+}
+
+func TestAkumaClientQueryInteractiveRejectsMalformedConfirmedDecodeArrays(t *testing.T) {
+	envelopes := map[string]string{
+		"completed": `"status":"completed","result":{"sql":"SELECT 1"}`,
+		"rejected":  `"status":"rejected","result":{"sql":"","error":"refused"}`,
+		"abstained": `"status":"abstained"`,
+	}
+	members := []string{
+		`"confirmedSemantics":"none"`,
+		`"confirmedSemantics":{}`,
+		`"confirmedSemantics":[1]`,
+		`"confirmedSemantics":[null]`,
+		`"confirmedSemantics":[{"id":""}]`,
+		`"confirmedSemantics":[{"id":"c1","version":"3"}]`,
+		`"driftedSemantics":"none"`,
+		`"driftedSemantics":["mac_invalid"]`,
+		`"driftedSemantics":[{"id":"d1"}]`,
+		`"driftedSemantics":[{"reason":"mac_invalid","target":"public.orders"}]`,
+		`"driftedSemantics":[{"reason":"mac_invalid","version":1.5}]`,
+		// R2: every confirmed claim is complete; every drift well-formed.
+		`"confirmedSemantics":[{"id":"c1"}]`,
+		`"confirmedSemantics":[{}]`,
+		`"confirmedSemantics":[{"id":"c1","version":0,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","proofKind":"proven_join","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}]`,
+		`"confirmedSemantics":[{"id":"c1","version":true,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","proofKind":"proven_join","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}]`,
+		`"driftedSemantics":[{}]`,
+		`"driftedSemantics":[{"id":"","reason":"mac_invalid"}]`,
+		`"driftedSemantics":[{"reason":"mac_invalid","version":0}]`,
+		`"driftedSemantics":[{"reason":"mac_invalid","version":true}]`,
+		`"driftedSemantics":[{"reason":"mac_invalid","target":{"sourceSchema":"public","sourceTable":"orders"}}]`,
+		// R3: the nine claim keys are exact and case-sensitive; version is an integer.
+		`"confirmedSemantics":[{"id":"c1","Version":1,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","proofKind":"proven_join","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}]`,
+		`"confirmedSemantics":[{"id":"c1","version":1.0,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","proofKind":"proven_join","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}]`,
+		// Drift keys are exact and case-sensitive too.
+		`"driftedSemantics":[{"Reason":"mac_invalid"}]`,
+		`"driftedSemantics":[{"reason":"mac_invalid","Version":2}]`,
+		`"driftedSemantics":[{"reason":"mac_invalid","target":{"SourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code"}}]`,
+	}
+	for status, envelope := range envelopes {
+		for _, member := range members {
+			t.Run(status+"/"+member, func(t *testing.T) {
+				_, err := akumaInteractiveFixture(t, `{`+envelope+`,`+member+`}`)
+				var apiErr *KaizenError
+				if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+					t.Fatalf("err=%#v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestAkumaClientQueryInteractiveLeavesConfirmedDecodeArraysRawOnFutureStatus(t *testing.T) {
+	resp, err := akumaInteractiveFixture(t, `{"status":"deferred","confirmedSemantics":"reshaped","driftedSemantics":7}`)
+	if err != nil {
+		t.Fatalf("future status must pass through: %v", err)
+	}
+	if resp.ConfirmedSemantics != nil || resp.DriftedSemantics != nil {
+		t.Fatalf("future status arrays must not be typed: %#v", resp)
+	}
+	if string(resp.RawResponse["confirmedSemantics"]) != `"reshaped"` || string(resp.RawResponse["driftedSemantics"]) != "7" {
+		t.Fatalf("raw=%#v", resp.RawResponse)
+	}
+}
+
+func TestAkumaConfirmedDecodeTransportAndTypes(t *testing.T) {
+	const source = "/v1/akuma/sources/src%2F1%20x/confirmed-decodes"
+	digests := `{"evidenceDigest":"e","proposalDigest":"p","verificationDigest":"v","objectSchemaFingerprint":"o","targetBindingDigest":"t"`
+	target := `{"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","lookupSchema":"public","lookupTable":"status_codes","codeColumn":"code","labelColumn":"label"}`
+	summary := `{"confirmedDecode":{"id":"d1","sourceId":"s1","version":1,"supersededVersion":null,"state":"human_confirmed","replayed":%s,"target":{"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code"},"confirmedAt":"2026-12-01T00:00:00Z","digests":` + digests + `,"promotionRecordDigest":"r"}}}`
+	refused := false
+	confirms := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]json.RawMessage
+		if r.Method == http.MethodPost {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+		}
+		switch r.Method + " " + r.URL.EscapedPath() {
+		case "POST " + source + "/check":
+			if string(body["sourceColumn"]) != `"status_code"` || body["scopeColumn"] != nil || body["categoryOrScope"] != nil || body["guardrails"] == nil {
+				t.Errorf("check body=%s", body)
+			}
+			if refused {
+				_, _ = w.Write([]byte(`{"verdict":"Contradicted","reason":"label_mismatch","failedCheck":"label_agreement","checks":[{"name":"label_agreement","outcome":"contradicted","reason":"label_mismatch","truncated":false}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"verdict":"DataCompatible","verificationId":"ver1","expiresAt":"2026-12-01T00:15:00Z","expectedActiveVersion":0,"target":` + target + `,"preview":{"categoryOrScope":null,"codeToMeaning":{"A":"Active"}},"warnings":[],"checks":[],"digests":` + digests + `,"lookupDataSha256":"l"}}`))
+		case "POST " + source + "/confirm":
+			if r.Header.Get("Idempotency-Key") != "confirm-key" || len(body) != 2 || string(body["expectedActiveVersion"]) != "0" || string(body["verificationId"]) != `"ver1"` {
+				t.Errorf("confirm header=%q body=%s", r.Header.Get("Idempotency-Key"), body)
+			}
+			confirms++
+			if confirms == 1 {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, summary, "false")
+				return
+			}
+			_, _ = fmt.Fprintf(w, summary, "true")
+		case "POST " + source + "/d%2F1/revoke":
+			if len(body) != 1 || string(body["expectedActiveVersion"]) != "1" {
+				t.Errorf("revoke body=%s", body)
+			}
+			_, _ = fmt.Fprintf(w, summary, "false")
+		case "GET " + source:
+			_, _ = w.Write([]byte(`{"active":[{"id":"d1","version":1,"confirmedAt":"2026-12-01T00:00:00Z","target":` + target + `,"selection":{"categoryOrScope":"retail","codeToMeaning":{"A":"Active"}},"digests":` + digests + `,"promotionRecordDigest":"r","lookupDataSha256":"l"}}],"drifted":[{"id":"d2","reason":"mac_invalid"}]}`))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.EscapedPath())
+		}
+	}))
+	defer server.Close()
+	client := NewClient(&ClientConfig{BaseURL: server.URL, APIKey: "test"})
+	ctx := context.Background()
+	const sourceID = "src/1 x"
+
+	checkReq := &AkumaCheckConfirmedDecodeRequest{SourceSchema: "public", SourceTable: "orders", SourceColumn: "status_code",
+		LookupSchema: "public", LookupTable: "status_codes", CodeColumn: "code", LabelColumn: "label", Guardrails: &Guardrails{ReadOnly: true}}
+	check, err := client.Akuma.CheckConfirmedDecode(ctx, sourceID, checkReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if check.Verdict != AkumaConfirmedDecodeVerdictDataCompatible || check.VerificationID != "ver1" || check.ExpectedActiveVersion == nil || *check.ExpectedActiveVersion != 0 ||
+		check.Preview.CategoryOrScope != nil || check.Preview.CodeToMeaning["A"] != "Active" || check.Target.ScopeColumn != "" || check.Digests.LookupDataSHA256 != "l" {
+		t.Fatalf("check=%#v", check)
+	}
+	refused = true
+	refusal, err := client.Akuma.CheckConfirmedDecode(ctx, sourceID, checkReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refusal.Verdict != AkumaConfirmedDecodeVerdictContradicted || refusal.VerificationID != "" || refusal.Preview != nil || refusal.Target != nil ||
+		refusal.FailedCheck != "label_agreement" || len(refusal.Checks) != 1 || refusal.Checks[0].Outcome != "contradicted" {
+		t.Fatalf("refusal=%#v", refusal)
+	}
+
+	confirmReq := &AkumaConfirmConfirmedDecodeRequest{VerificationID: "ver1", ExpectedActiveVersion: 0, IdempotencyKey: "confirm-key"}
+	created, err := client.Akuma.ConfirmConfirmedDecode(ctx, sourceID, confirmReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.ConfirmedDecode.Replayed || created.ConfirmedDecode.SupersededVersion != nil || created.ConfirmedDecode.Digests.PromotionRecordDigest != "r" {
+		t.Fatalf("created=%#v", created)
+	}
+	replay, err := client.Akuma.ConfirmConfirmedDecode(ctx, sourceID, confirmReq)
+	if err != nil || !replay.ConfirmedDecode.Replayed || replay.ConfirmedDecode.ID != created.ConfirmedDecode.ID {
+		t.Fatalf("replay=%#v err=%v", replay, err)
+	}
+
+	revoked, err := client.Akuma.RevokeConfirmedDecode(ctx, sourceID, "d/1", &AkumaRevokeConfirmedDecodeRequest{ExpectedActiveVersion: 1})
+	if err != nil || revoked.ConfirmedDecode.ID != "d1" {
+		t.Fatalf("revoke=%#v err=%v", revoked, err)
+	}
+
+	list, err := client.Akuma.ListConfirmedDecodes(ctx, sourceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Active) != 1 || *list.Active[0].Selection.CategoryOrScope != "retail" || list.Active[0].Digests.PromotionRecordDigest != "r" ||
+		len(list.Drifted) != 1 || list.Drifted[0].Reason != "mac_invalid" || list.Drifted[0].Version != nil {
+		t.Fatalf("list=%#v", list)
+	}
+	if confirms != 2 {
+		t.Fatalf("confirms=%d", confirms)
+	}
+}
+
+func TestAkumaConfirmedDecodeRequiresFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("no request may be sent: %s %s", r.Method, r.URL.EscapedPath())
+	}))
+	defer server.Close()
+	client := NewClient(&ClientConfig{BaseURL: server.URL, APIKey: "test"})
+	ctx := context.Background()
+	checkReq := &AkumaCheckConfirmedDecodeRequest{SourceSchema: "public"}
+	calls := map[string]func() error{
+		"check empty source": func() error { _, err := client.Akuma.CheckConfirmedDecode(ctx, " ", checkReq); return err },
+		"check nil request":  func() error { _, err := client.Akuma.CheckConfirmedDecode(ctx, "s1", nil); return err },
+		"confirm empty source": func() error {
+			_, err := client.Akuma.ConfirmConfirmedDecode(ctx, "", &AkumaConfirmConfirmedDecodeRequest{VerificationID: "v", IdempotencyKey: "k"})
+			return err
+		},
+		"confirm missing key": func() error {
+			_, err := client.Akuma.ConfirmConfirmedDecode(ctx, "s1", &AkumaConfirmConfirmedDecodeRequest{VerificationID: "v", IdempotencyKey: "  "})
+			return err
+		},
+		"confirm nil request": func() error { _, err := client.Akuma.ConfirmConfirmedDecode(ctx, "s1", nil); return err },
+		"confirm empty verification": func() error {
+			_, err := client.Akuma.ConfirmConfirmedDecode(ctx, "s1", &AkumaConfirmConfirmedDecodeRequest{VerificationID: " ", IdempotencyKey: "k"})
+			return err
+		},
+		"revoke empty decode": func() error {
+			_, err := client.Akuma.RevokeConfirmedDecode(ctx, "s1", "", &AkumaRevokeConfirmedDecodeRequest{ExpectedActiveVersion: 1})
+			return err
+		},
+		"revoke empty source": func() error {
+			_, err := client.Akuma.RevokeConfirmedDecode(ctx, "", "d1", &AkumaRevokeConfirmedDecodeRequest{ExpectedActiveVersion: 1})
+			return err
+		},
+		"revoke nil request": func() error { _, err := client.Akuma.RevokeConfirmedDecode(ctx, "s1", "d1", nil); return err },
+		"list empty source":  func() error { _, err := client.Akuma.ListConfirmedDecodes(ctx, ""); return err },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			var apiErr *KaizenError
+			if err := call(); !errors.As(err, &apiErr) || apiErr.Code != "INVALID_REQUEST" {
+				t.Fatalf("err=%#v", err)
+			}
+		})
+	}
+}
+
+func TestAkumaConfirmedDecodeCodesStayInTransportData(t *testing.T) {
+	cases := []struct {
+		code   string
+		status int
+	}{
+		{"invalid_request", 400}, {"idempotency_key_required", 400}, {"identifier_invalid", 400},
+		{"source_not_found", 404}, {"verification_not_found", 404}, {"decode_not_found", 404},
+		{"version_conflict", 409}, {"idempotency_conflict", 409}, {"source_not_full_admission", 409}, {"target_unverified", 409},
+		{"verification_expired", 410}, {"integrity_failure", 500}, {"source_unavailable", 502}, {"confirmed_decodes_unavailable", 503},
+	}
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(tc.status)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "fixed text", "code": tc.code, "request_id": "req"})
+			}))
+			defer server.Close()
+			client := NewClient(&ClientConfig{BaseURL: server.URL, APIKey: "test"})
+			_, err := client.Akuma.ConfirmConfirmedDecode(context.Background(), "s1", &AkumaConfirmConfirmedDecodeRequest{VerificationID: "v", IdempotencyKey: "k"})
+			var apiErr *KaizenError
+			if !errors.As(err, &apiErr) || apiErr.Status != tc.status || apiErr.Code != "" || apiErr.Data["code"] != tc.code {
+				t.Fatalf("error=%#v", err)
+			}
+		})
+	}
+}
+
+// akumaOversizedAbstainedReplay is the backend's
+// buildAkumaOversizedReplayPlaceholderWithSQL("abstained", "", 1048577): one
+// byte over the 1 MiB replay cap, as json.Marshal writes it.
+const akumaOversizedAbstainedReplay = `{"status":"abstained","result":{"sql":"","warnings":["result too large for idempotent replay (1048577 bytes \u003e 1048576-byte cap); the original consume returned the full result, but replays preserve only the SQL — re-execute it directly to recover the rows."]}}`
+
+func TestAkumaClientQueryInteractiveAbstainedResultRule(t *testing.T) {
+	// The backend's oversized abstained replay is a valid abstained envelope.
+	resp, err := akumaInteractiveFixture(t, akumaOversizedAbstainedReplay)
+	if err != nil {
+		t.Fatalf("oversized abstained replay must parse: %v", err)
+	}
+	if resp.Status != AkumaInteractiveQueryStatusAbstained || resp.Result == nil || resp.Result.SQL != "" || len(resp.Result.Warnings) != 1 ||
+		resp.ConfirmedSemantics != nil || resp.DriftedSemantics != nil {
+		t.Fatalf("placeholder=%#v", resp)
+	}
+	if nullResult, err := akumaInteractiveFixture(t, `{"status":"abstained","result":null,"confirmedSemantics":[],"driftedSemantics":[]}`); err != nil || nullResult.Result != nil {
+		t.Fatalf("null result=%#v err=%v", nullResult, err)
+	}
+
+	confirmed := `[{"id":"c1","version":1,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","proofKind":"proven_join","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}]`
+	for name, body := range map[string]string{
+		"answer sql":               `{"status":"abstained","result":{"sql":"SELECT 1"},"confirmedSemantics":[],"driftedSemantics":[]}`,
+		"answer sql with warnings": `{"status":"abstained","result":{"sql":"SELECT 1","warnings":["w"]}}`,
+		"rows":                     `{"status":"abstained","result":{"sql":"","rows":[{"n":1}],"warnings":["w"]}}`,
+		"columns":                  `{"status":"abstained","result":{"sql":"","columns":["n"],"warnings":["w"]}}`,
+		"explanation":              `{"status":"abstained","result":{"sql":"","explanation":"counts","warnings":["w"]}}`,
+		"tables":                   `{"status":"abstained","result":{"sql":"","tables":["orders"],"warnings":["w"]}}`,
+		"no warnings":              `{"status":"abstained","result":{"sql":""}}`,
+		"blank warning":            `{"status":"abstained","result":{"sql":"","warnings":[" "]}}`,
+		"non-object result":        `{"status":"abstained","result":"SELECT 1"}`,
+		"confirmed claim":          `{"status":"abstained","confirmedSemantics":` + confirmed + `,"driftedSemantics":[]}`,
+		"clarification":            `{"status":"abstained","clarification":{"clarificationToken":"t"}}`,
+		"provenance":               `{"status":"abstained","provenance":{"provenanceFidelity":"full"}}`,
+		// R3: the placeholder is exactly {sql:"",warnings:[...]}; clarification
+		// and provenance are refused even when null.
+		"unknown answer key":  `{"status":"abstained","result":{"sql":"","warnings":["w"],"answer":"leaked"}}`,
+		"case-mismatched SQL": `{"status":"abstained","result":{"SQL":"SELECT 1","sql":"","warnings":["w"]}}`,
+		"empty error member":  `{"status":"abstained","result":{"sql":"","warnings":["w"],"error":""}}`,
+		"missing sql":         `{"status":"abstained","result":{"warnings":["w"]}}`,
+		"null sql":            `{"status":"abstained","result":{"sql":null,"warnings":["w"]}}`,
+		"null warning":        `{"status":"abstained","result":{"sql":"","warnings":[null]}}`,
+		"null clarification":  `{"status":"abstained","clarification":null}`,
+		"null provenance":     `{"status":"abstained","provenance":null}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := akumaInteractiveFixture(t, body)
+			var apiErr *KaizenError
+			if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+				t.Fatalf("err=%#v", err)
+			}
+		})
+	}
+}
+
+func TestAkumaClientQueryInteractiveRejectedRefusesConfirmedClaims(t *testing.T) {
+	confirmed := `[{"id":"c1","version":1,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","proofKind":"proven_join","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}]`
+	_, err := akumaInteractiveFixture(t, `{"status":"rejected","result":{"sql":"","error":"refused"},"confirmedSemantics":`+confirmed+`,"driftedSemantics":[]}`)
+	var apiErr *KaizenError
+	if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+		t.Fatalf("err=%#v", err)
+	}
+	resp, err := akumaInteractiveFixture(t, `{"status":"rejected","result":{"sql":"","error":"refused"},"confirmedSemantics":[],"driftedSemantics":[]}`)
+	if err != nil || resp.ConfirmedSemantics == nil || len(resp.ConfirmedSemantics) != 0 {
+		t.Fatalf("empty claims=%#v err=%v", resp, err)
+	}
+}
+
+// akumaConfirmedDecodeBodyClient answers every request with status and body.
+func akumaConfirmedDecodeBodyClient(t *testing.T, status int, body string) *Client {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(server.Close)
+	return NewClient(&ClientConfig{BaseURL: server.URL, APIKey: "test"})
+}
+
+const (
+	akumaDigestsFixture = `{"evidenceDigest":"e","proposalDigest":"p","verificationDigest":"v","objectSchemaFingerprint":"o","targetBindingDigest":"t","lookupDataSha256":"l"}`
+	akumaTargetFixture  = `{"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","lookupSchema":"public","lookupTable":"status_codes","codeColumn":"code","labelColumn":"label"}`
+)
+
+func akumaCompatibleCheckFixture(replace, with string) string {
+	body := `{"verdict":"DataCompatible","verificationId":"ver1","expiresAt":"2026-12-01T00:15:00Z","expectedActiveVersion":0,"target":` + akumaTargetFixture +
+		`,"preview":{"categoryOrScope":null,"codeToMeaning":{"A":"Active"}},"warnings":[],"checks":[],"digests":` + akumaDigestsFixture + `}`
+	return strings.Replace(body, replace, with, 1)
+}
+
+func TestAkumaCheckConfirmedDecodeRequiresVerdictMembers(t *testing.T) {
+	checkReq := &AkumaCheckConfirmedDecodeRequest{SourceSchema: "public"}
+	for name, body := range map[string]string{
+		"missing expectedActiveVersion":  akumaCompatibleCheckFixture(`"expectedActiveVersion":0,`, ""),
+		"null expectedActiveVersion":     akumaCompatibleCheckFixture(`"expectedActiveVersion":0`, `"expectedActiveVersion":null`),
+		"bool expectedActiveVersion":     akumaCompatibleCheckFixture(`"expectedActiveVersion":0`, `"expectedActiveVersion":false`),
+		"negative expectedActiveVersion": akumaCompatibleCheckFixture(`"expectedActiveVersion":0`, `"expectedActiveVersion":-1`),
+		"missing warnings":               akumaCompatibleCheckFixture(`"warnings":[],`, ""),
+		"missing checks":                 akumaCompatibleCheckFixture(`"checks":[],`, ""),
+		"partial target":                 akumaCompatibleCheckFixture(`"labelColumn":"label"`, `"labelColumn":""`),
+		"missing codeToMeaning":          akumaCompatibleCheckFixture(`,"codeToMeaning":{"A":"Active"}`, ""),
+		"missing digest":                 akumaCompatibleCheckFixture(`"targetBindingDigest":"t",`, ""),
+		"missing expiresAt":              akumaCompatibleCheckFixture(`"expiresAt":"2026-12-01T00:15:00Z",`, ""),
+		"bare refusal":                   `{"verdict":"Contradicted"}`,
+		"refusal without failedCheck":    `{"verdict":"Inconclusive","reason":"source_unreadable","checks":[]}`,
+		"refusal without reason":         `{"verdict":"Contradicted","reason":"","failedCheck":"label_agreement","checks":[]}`,
+		"refusal without checks":         `{"verdict":"Contradicted","reason":"label_mismatch","failedCheck":"label_agreement"}`,
+		"not an object":                  `[]`,
+		// R3: nested records are complete.
+		"blank verificationId":        akumaCompatibleCheckFixture(`"verificationId":"ver1"`, `"verificationId":" "`),
+		"missing categoryOrScope":     akumaCompatibleCheckFixture(`"categoryOrScope":null,`, ""),
+		"cased categoryOrScope":       akumaCompatibleCheckFixture(`"categoryOrScope":null`, `"CategoryOrScope":null`),
+		"non-string meaning":          akumaCompatibleCheckFixture(`{"A":"Active"}`, `{"A":1}`),
+		"empty check entry":           akumaCompatibleCheckFixture(`"checks":[]`, `"checks":[{}]`),
+		"check without truncated":     akumaCompatibleCheckFixture(`"checks":[]`, `"checks":[{"name":"n","outcome":"passed","reason":"passed"}]`),
+		"check with blank reason":     akumaCompatibleCheckFixture(`"checks":[]`, `"checks":[{"name":"n","outcome":"passed","reason":"","truncated":false}]`),
+		"null warning":                akumaCompatibleCheckFixture(`"warnings":[]`, `"warnings":[null]`),
+		"empty warning":               akumaCompatibleCheckFixture(`"warnings":[]`, `"warnings":[{}]`),
+		"null alternate label":        akumaCompatibleCheckFixture(`"warnings":[]`, `"warnings":[{"code":"c","alternateLabelColumns":[null]}]`),
+		"negative competing count":    akumaCompatibleCheckFixture(`"warnings":[]`, `"warnings":[{"code":"c","competingScopeCount":-1}]`),
+		"bool competing count":        akumaCompatibleCheckFixture(`"warnings":[]`, `"warnings":[{"code":"c","competingScopeCount":true}]`),
+		"refusal with empty check":    `{"verdict":"Contradicted","reason":"label_mismatch","failedCheck":"label_agreement","checks":[{}]}`,
+		"refusal with partial target": `{"verdict":"Contradicted","reason":"label_mismatch","failedCheck":"label_agreement","checks":[],"target":{"sourceSchema":"public"}}`,
+		// A present refusal target is complete, never null.
+		"refusal with null target": `{"verdict":"Contradicted","reason":"label_mismatch","failedCheck":"label_agreement","checks":[],"target":null}`,
+		// A meaning is a string, never null.
+		"null meaning": akumaCompatibleCheckFixture(`{"A":"Active"}`, `{"A":null}`),
+		// Warning members, when present, are wire-real: a count of at least 1
+		// and a non-null array.
+		"zero competing count":  akumaCompatibleCheckFixture(`"warnings":[]`, `"warnings":[{"code":"rival_scan_passing","competingScopeCount":0}]`),
+		"null competing count":  akumaCompatibleCheckFixture(`"warnings":[]`, `"warnings":[{"code":"rival_scan_passing","competingScopeCount":null}]`),
+		"null alternate labels": akumaCompatibleCheckFixture(`"warnings":[]`, `"warnings":[{"code":"rival_scan_passing","alternateLabelColumns":null}]`),
+		// Wire keys are exact and case-sensitive.
+		"cased verdict":               akumaCompatibleCheckFixture(`"verdict":"DataCompatible"`, `"Verdict":"DataCompatible"`),
+		"cased expectedActiveVersion": akumaCompatibleCheckFixture(`"expectedActiveVersion":0`, `"ExpectedActiveVersion":0`),
+		"cased target member":         akumaCompatibleCheckFixture(`"labelColumn":"label"`, `"LabelColumn":"label"`),
+		"cased digest":                akumaCompatibleCheckFixture(`"evidenceDigest":"e"`, `"EvidenceDigest":"e"`),
+		"refusal cased reason":        `{"verdict":"Contradicted","Reason":"label_mismatch","failedCheck":"label_agreement","checks":[]}`,
+		"refusal cased verdict":       `{"Verdict":"Contradicted","reason":"label_mismatch","failedCheck":"label_agreement","checks":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := akumaConfirmedDecodeBodyClient(t, http.StatusOK, body)
+			_, err := client.Akuma.CheckConfirmedDecode(context.Background(), "s1", checkReq)
+			var apiErr *KaizenError
+			if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+				t.Fatalf("err=%#v", err)
+			}
+		})
+	}
+	// failedCheck may be present and empty.
+	client := akumaConfirmedDecodeBodyClient(t, http.StatusOK, `{"verdict":"Inconclusive","reason":"verification_error","failedCheck":"","checks":[]}`)
+	refusal, err := client.Akuma.CheckConfirmedDecode(context.Background(), "s1", checkReq)
+	if err != nil || refusal.FailedCheck != "" || refusal.ExpectedActiveVersion != nil {
+		t.Fatalf("refusal=%#v err=%v", refusal, err)
+	}
+	// Complete check and warning entries, and a complete refusal target, pass.
+	check := `{"name":"label_agreement","outcome":"passed","reason":"passed","truncated":true}`
+	warning := `{"code":"rival_scan_passing","alternateLabelColumns":["name"],"competingScopeCount":1}`
+	client = akumaConfirmedDecodeBodyClient(t, http.StatusOK, strings.Replace(akumaCompatibleCheckFixture(`"checks":[]`, `"checks":[`+check+`]`), `"warnings":[]`, `"warnings":[`+warning+`]`, 1))
+	compatible, err := client.Akuma.CheckConfirmedDecode(context.Background(), "s1", checkReq)
+	if err != nil || len(compatible.Checks) != 1 || !compatible.Checks[0].Truncated || compatible.Checks[0].Reason != "passed" ||
+		len(compatible.Warnings) != 1 || compatible.Warnings[0].AlternateLabelColumns[0] != "name" || compatible.Warnings[0].CompetingScopeCount != 1 {
+		t.Fatalf("compatible=%#v err=%v", compatible, err)
+	}
+	// A genuine empty meaning is kept, not refused.
+	client = akumaConfirmedDecodeBodyClient(t, http.StatusOK, akumaCompatibleCheckFixture(`{"A":"Active"}`, `{"A":""}`))
+	if compatible, err = client.Akuma.CheckConfirmedDecode(context.Background(), "s1", checkReq); err != nil ||
+		!reflect.DeepEqual(compatible.Preview.CodeToMeaning, map[string]string{"A": ""}) {
+		t.Fatalf("empty meaning=%#v err=%v", compatible, err)
+	}
+	client = akumaConfirmedDecodeBodyClient(t, http.StatusOK, `{"verdict":"Contradicted","reason":"label_mismatch","failedCheck":"label_agreement","checks":[`+check+`],"target":`+akumaTargetFixture+`}`)
+	if refusal, err = client.Akuma.CheckConfirmedDecode(context.Background(), "s1", checkReq); err != nil || refusal.Target == nil || refusal.Target.LabelColumn != "label" {
+		t.Fatalf("refusal=%#v err=%v", refusal, err)
+	}
+}
+
+func TestAkumaConfirmedDecodeListAndMutationRequireBodies(t *testing.T) {
+	ctx := context.Background()
+	summary := func(replace, with string) string {
+		body := `{"confirmedDecode":{"id":"d1","sourceId":"s1","version":2,"supersededVersion":null,"state":"human_confirmed","replayed":false,"target":{"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code"},"confirmedAt":"2026-12-01T00:00:00Z","digests":` + akumaDigestsFixture + `}}`
+		return strings.Replace(body, replace, with, 1)
+	}
+	mutations := map[string]string{
+		"empty object":    `{}`,
+		"null summary":    `{"confirmedDecode":null}`,
+		"empty id":        summary(`"id":"d1"`, `"id":""`),
+		"zero version":    summary(`"version":2`, `"version":0`),
+		"partial target":  summary(`"sourceColumn":"status_code"`, `"sourceColumn":""`),
+		"missing digests": summary(`,"digests":`+akumaDigestsFixture, ""),
+		"missing state":   summary(`"state":"human_confirmed",`, ""),
+		"string replayed": summary(`"replayed":false`, `"replayed":"no"`),
+		// R3: replayed and supersededVersion are required wire keys.
+		"missing replayed":           summary(`"replayed":false,`, ""),
+		"null replayed":              summary(`"replayed":false`, `"replayed":null`),
+		"cased replayed":             summary(`"replayed":false`, `"Replayed":false`),
+		"missing supersededVersion":  summary(`"supersededVersion":null,`, ""),
+		"zero supersededVersion":     summary(`"supersededVersion":null`, `"supersededVersion":0`),
+		"bool supersededVersion":     summary(`"supersededVersion":null`, `"supersededVersion":true`),
+		"fraction supersededVersion": summary(`"supersededVersion":null`, `"supersededVersion":1.5`),
+		// Wire keys are exact and case-sensitive.
+		"cased version":       summary(`"version":2`, `"Version":2`),
+		"cased state":         summary(`"state":"human_confirmed"`, `"State":"human_confirmed"`),
+		"cased target member": summary(`"sourceColumn":"status_code"`, `"SourceColumn":"status_code"`),
+		"cased digest":        summary(`"evidenceDigest":"e"`, `"EvidenceDigest":"e"`),
+	}
+	for name, body := range mutations {
+		t.Run("confirm/"+name, func(t *testing.T) {
+			client := akumaConfirmedDecodeBodyClient(t, http.StatusCreated, body)
+			_, err := client.Akuma.ConfirmConfirmedDecode(ctx, "s1", &AkumaConfirmConfirmedDecodeRequest{VerificationID: "v", IdempotencyKey: "k"})
+			var apiErr *KaizenError
+			if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+				t.Fatalf("err=%#v", err)
+			}
+		})
+		t.Run("revoke/"+name, func(t *testing.T) {
+			client := akumaConfirmedDecodeBodyClient(t, http.StatusOK, body)
+			_, err := client.Akuma.RevokeConfirmedDecode(ctx, "s1", "d1", &AkumaRevokeConfirmedDecodeRequest{ExpectedActiveVersion: 1})
+			var apiErr *KaizenError
+			if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+				t.Fatalf("err=%#v", err)
+			}
+		})
+	}
+	ok := akumaConfirmedDecodeBodyClient(t, http.StatusOK, summary(`"replayed":false`, `"replayed":true`))
+	replay, err := ok.Akuma.ConfirmConfirmedDecode(ctx, "s1", &AkumaConfirmConfirmedDecodeRequest{VerificationID: "v", IdempotencyKey: "k"})
+	if err != nil || !replay.ConfirmedDecode.Replayed || replay.ConfirmedDecode.SupersededVersion != nil {
+		t.Fatalf("replay=%#v err=%v", replay, err)
+	}
+	superseding := akumaConfirmedDecodeBodyClient(t, http.StatusOK, summary(`"supersededVersion":null`, `"supersededVersion":1`))
+	revoked, err := superseding.Akuma.RevokeConfirmedDecode(ctx, "s1", "d1", &AkumaRevokeConfirmedDecodeRequest{ExpectedActiveVersion: 2})
+	if err != nil || revoked.ConfirmedDecode.Replayed || revoked.ConfirmedDecode.SupersededVersion == nil || *revoked.ConfirmedDecode.SupersededVersion != 1 {
+		t.Fatalf("revoked=%#v err=%v", revoked, err)
+	}
+
+	active := `{"id":"d1","version":1,"confirmedAt":"2026-12-01T00:00:00Z","target":` + akumaTargetFixture + `,"selection":{"categoryOrScope":null,"codeToMeaning":{"A":"Active"}},"digests":` + akumaDigestsFixture + `}`
+	for name, body := range map[string]string{
+		"empty object":      `{}`,
+		"missing drifted":   `{"active":[]}`,
+		"null active":       `{"active":null,"drifted":[]}`,
+		"incomplete active": `{"active":[{"id":"d1"}],"drifted":[]}`,
+		"zero version":      `{"active":[` + strings.Replace(active, `"version":1`, `"version":0`, 1) + `],"drifted":[]}`,
+		"missing selection": `{"active":[` + strings.Replace(active, `"codeToMeaning":{"A":"Active"}`, `"codeToMeaning":null`, 1) + `],"drifted":[]}`,
+		"missing scope":     `{"active":[` + strings.Replace(active, `"categoryOrScope":null,`, "", 1) + `],"drifted":[]}`,
+		"empty drift":       `{"active":[],"drifted":[{}]}`,
+		"partial drift":     `{"active":[],"drifted":[{"reason":"mac_invalid","target":{"sourceSchema":"public"}}]}`,
+		"null meaning":      `{"active":[` + strings.Replace(active, `{"A":"Active"}`, `{"A":null}`, 1) + `],"drifted":[]}`,
+		// Wire keys are exact and case-sensitive.
+		"cased active version": `{"active":[` + strings.Replace(active, `"version":1`, `"Version":1`, 1) + `],"drifted":[]}`,
+		"cased active target":  `{"active":[` + strings.Replace(active, `"codeColumn":"code"`, `"CodeColumn":"code"`, 1) + `],"drifted":[]}`,
+		"cased list array":     `{"Active":[],"active":[],"drifted":[]}`,
+		"cased drift reason":   `{"active":[],"drifted":[{"Reason":"mac_invalid"}]}`,
+		"cased drift version":  `{"active":[],"drifted":[{"reason":"mac_invalid","Version":2}]}`,
+	} {
+		t.Run("list/"+name, func(t *testing.T) {
+			client := akumaConfirmedDecodeBodyClient(t, http.StatusOK, body)
+			_, err := client.Akuma.ListConfirmedDecodes(ctx, "s1")
+			var apiErr *KaizenError
+			if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+				t.Fatalf("err=%#v", err)
+			}
+		})
+	}
+	empty := akumaConfirmedDecodeBodyClient(t, http.StatusOK, `{"active":[],"drifted":[]}`)
+	list, err := empty.Akuma.ListConfirmedDecodes(ctx, "s1")
+	if err != nil || list.Active == nil || list.Drifted == nil || len(list.Active) != 0 || len(list.Drifted) != 0 {
+		t.Fatalf("empty list=%#v err=%v", list, err)
+	}
+	full := akumaConfirmedDecodeBodyClient(t, http.StatusOK, `{"active":[`+active+`],"drifted":[{"reason":"row_unreadable"}]}`)
+	if list, err := full.Akuma.ListConfirmedDecodes(ctx, "s1"); err != nil || len(list.Active) != 1 || list.Drifted[0].Reason != "row_unreadable" {
+		t.Fatalf("list=%#v err=%v", list, err)
+	}
+}
+
+// assertAkumaJSONRoundTrip re-encodes a parsed value and requires the wire
+// JSON it came from, member for member.
+func assertAkumaJSONRoundTrip(t *testing.T, wire string, parsed interface{}) {
+	t.Helper()
+	encoded, err := json.Marshal(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want, got interface{}
+	if err := json.Unmarshal([]byte(wire), &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encoded, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip changed the wire JSON:\n got  %s\n want %s", encoded, wire)
+	}
+}
+
+func TestAkumaConfirmedDecodeTypesRoundTripWireJSON(t *testing.T) {
+	// (a) Enabled: present-empty arrays stay [], distinct from flag-off.
+	enabled := `{"status":"completed","result":{"sql":"SELECT 1","rows":[{"n":1}]},"confirmedSemantics":[],"driftedSemantics":[]}`
+	resp, err := akumaInteractiveFixture(t, enabled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertAkumaJSONRoundTrip(t, enabled, resp)
+	// (b) Flag off: both arrays stay omitted.
+	off := `{"status":"completed","result":{"sql":"SELECT 1","rows":[{"n":1}]}}`
+	if resp, err = akumaInteractiveFixture(t, off); err != nil {
+		t.Fatal(err)
+	}
+	assertAkumaJSONRoundTrip(t, off, resp)
+
+	checkReq := &AkumaCheckConfirmedDecodeRequest{SourceSchema: "public"}
+	// (c) DataCompatible keeps expectedActiveVersion 0 and warnings [].
+	compatible := akumaCompatibleCheckFixture("", "")
+	check, err := akumaConfirmedDecodeBodyClient(t, http.StatusOK, compatible).Akuma.CheckConfirmedDecode(context.Background(), "s1", checkReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertAkumaJSONRoundTrip(t, compatible, check)
+	// (d) A refusal omits expectedActiveVersion and keeps an empty failedCheck.
+	refused := `{"verdict":"Inconclusive","reason":"verification_error","failedCheck":"","checks":[]}`
+	if check, err = akumaConfirmedDecodeBodyClient(t, http.StatusOK, refused).Akuma.CheckConfirmedDecode(context.Background(), "s1", checkReq); err != nil {
+		t.Fatal(err)
+	}
+	assertAkumaJSONRoundTrip(t, refused, check)
 }
