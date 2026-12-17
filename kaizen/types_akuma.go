@@ -34,7 +34,8 @@ const (
 // Guardrails contains security constraints for queries.
 type Guardrails struct {
 	ReadOnly bool `json:"readOnly,omitempty"`
-	// AllowTables restricts canonical physical names in all modes (empty disables).
+	// AllowTables restricts canonical physical names in all modes. An empty list
+	// disables this check except on sample sources, which retain their two-table limit.
 	// Nonempty requires postgres/mysql extraction; unsupported SQL fails closed.
 	// Qualification is exact; unquoted Postgres entries fold, quoted entries are
 	// byte-exact, and MySQL is case-sensitive. See https://www.kaizenaisystems.com/docs for limits.
@@ -75,11 +76,8 @@ const (
 	AkumaInteractiveQueryStatusCompleted          AkumaInteractiveQueryStatus = "completed"
 	AkumaInteractiveQueryStatusRejected           AkumaInteractiveQueryStatus = "rejected"
 	AkumaInteractiveQueryStatusNeedsClarification AkumaInteractiveQueryStatus = "needs_clarification"
-	// AkumaInteractiveQueryStatusAbstained (Kai v1, only when confirmed lookup
-	// decodes were enabled when the query executed; a clarification replay can
-	// return it later) withholds an answer that depended on a confirmed meaning
-	// the server could not prove: no Result, Clarification or Provenance, with
-	// ConfirmedSemantics empty and DriftedSemantics set. Its only Result is an
+	// AkumaInteractiveQueryStatusAbstained withholds an answer when the server
+	// cannot prove a confirmed meaning or tenant scope. Its only Result is an
 	// oversized clarification replay's placeholder: exactly an empty SQL and
 	// non-empty Warnings.
 	AkumaInteractiveQueryStatusAbstained AkumaInteractiveQueryStatus = "abstained"
@@ -106,11 +104,108 @@ type AkumaClarification struct {
 	ExpiresAt          string                     `json:"expiresAt"`
 }
 
+// AkumaTenantPolicyInput configures a connected PostgreSQL source.
+// Omit fields for the other mode. Table names are schema-qualified.
+type AkumaTenantPolicyInput struct {
+	Mode                   string   `json:"mode"`
+	TenantColumn           *string  `json:"tenantColumn,omitempty"`
+	TenantValueType        *string  `json:"tenantValueType,omitempty"`
+	RLSSessionSetting      *string  `json:"rlsSessionSetting,omitempty"`
+	AllowedTables          []string `json:"allowedTables,omitempty"`
+	SharedReferenceTables  []string `json:"sharedReferenceTables,omitempty"`
+	TenantSchemaPrefix     *string  `json:"tenantSchemaPrefix,omitempty"`
+	SharedReferenceSchemas []string `json:"sharedReferenceSchemas,omitempty"`
+}
+
+type AkumaSourceTenantPolicy struct {
+	AkumaTenantPolicyInput
+	SourceID       string `json:"sourceId"`
+	PolicyRevision int64  `json:"policyRevision"`
+	CreatedAt      string `json:"createdAt"`
+	UpdatedAt      string `json:"updatedAt"`
+}
+
+// MarshalJSON preserves required nulls and empty arrays in responses.
+// The embedded input still omits unset fields on PUT.
+func (p AkumaSourceTenantPolicy) MarshalJSON() ([]byte, error) {
+	type plain AkumaSourceTenantPolicy
+	return json.Marshal(struct {
+		plain
+		TenantColumn           *string  `json:"tenantColumn"`
+		TenantValueType        *string  `json:"tenantValueType"`
+		RLSSessionSetting      *string  `json:"rlsSessionSetting"`
+		TenantSchemaPrefix     *string  `json:"tenantSchemaPrefix"`
+		AllowedTables          []string `json:"allowedTables"`
+		SharedReferenceTables  []string `json:"sharedReferenceTables"`
+		SharedReferenceSchemas []string `json:"sharedReferenceSchemas"`
+	}{
+		plain:                  plain(p),
+		TenantColumn:           p.TenantColumn,
+		TenantValueType:        p.TenantValueType,
+		RLSSessionSetting:      p.RLSSessionSetting,
+		TenantSchemaPrefix:     p.TenantSchemaPrefix,
+		AllowedTables:          p.AllowedTables,
+		SharedReferenceTables:  p.SharedReferenceTables,
+		SharedReferenceSchemas: p.SharedReferenceSchemas,
+	})
+}
+
+// AkumaTenantTokenRequest binds exactly one of TenantValue or TenantSchema.
+type AkumaTenantTokenRequest struct {
+	TenantValue  *string `json:"tenantValue,omitempty"`
+	TenantSchema *string `json:"tenantSchema,omitempty"`
+	TTLSeconds   *int    `json:"ttlSeconds,omitempty"`
+}
+
+type AkumaTenantTokenResponse struct {
+	Token          string `json:"token"`
+	ExpiresAt      string `json:"expiresAt"`
+	PolicyRevision int64  `json:"policyRevision"`
+	Mode           string `json:"mode"`
+	SourceID       string `json:"sourceId"`
+}
+
+// AkumaListUnansweredQuestionsRequest leaves nil filters at their server defaults.
+type AkumaListUnansweredQuestionsRequest struct {
+	Window *string `json:"window,omitempty"`
+	Scope  *string `json:"scope,omitempty"`
+	Limit  *int    `json:"limit,omitempty"`
+}
+
+type AkumaUnansweredQuestion struct {
+	PromptSHA256        string  `json:"promptSha256"`
+	Count               int64   `json:"count"`
+	DistinctTenantCount int64   `json:"distinctTenantCount"`
+	Reason              string  `json:"reason"`
+	Scoped              bool    `json:"scoped"`
+	LastSeenAt          string  `json:"lastSeenAt"`
+	SamplePrompt        *string `json:"samplePrompt"`
+}
+
+type AkumaUnansweredQuestionsResponse struct {
+	SourceID        string                    `json:"sourceId"`
+	Window          string                    `json:"window"`
+	TotalUnanswered int64                     `json:"totalUnanswered"`
+	Questions       []AkumaUnansweredQuestion `json:"questions"`
+}
+
+// AkumaTenantScopeReceipt reports a completed query's value-free isolation proof.
+type AkumaTenantScopeReceipt struct {
+	Mode                  string `json:"mode"`
+	Verified              bool   `json:"verified"`
+	ScopedTables          int    `json:"scopedTables"`
+	SharedReferenceTables int    `json:"sharedReferenceTables"`
+	RLSArmed              bool   `json:"rlsArmed"`
+	Checker               string `json:"checker"`
+}
+
 // AkumaInteractiveQueryResponse is the response from the interactive Akuma
 // query protocol. Either Result (completed/rejected) or Clarification
 // (needs_clarification) is set; future statuses pass through RawResponse only.
 // Provenance is present only on completed results that carry executed SQL.
 type AkumaInteractiveQueryResponse struct {
+	Code          string                      `json:"code,omitempty"`
+	TenantScope   *AkumaTenantScopeReceipt    `json:"tenantScope,omitempty"`
 	Metric        *AkumaMetric                `json:"metric,omitempty"`
 	Status        AkumaInteractiveQueryStatus `json:"status"`
 	Result        *AkumaQueryResponse         `json:"result,omitempty"`
@@ -307,6 +402,7 @@ type AkumaSource struct {
 	Name              string                   `json:"name"`
 	Dialect           SQLDialect               `json:"dialect"`
 	IsManual          bool                     `json:"isManual"`
+	IsSample          bool                     `json:"isSample"`
 	TargetSchemas     []string                 `json:"targetSchemas"`
 	Status            AkumaSourceStatus        `json:"status"`
 	LastError         string                   `json:"lastError,omitempty"`
@@ -320,15 +416,17 @@ type AkumaSource struct {
 
 // AkumaSourcesResponse is the response from list sources.
 type AkumaSourcesResponse struct {
-	Sources []AkumaSource `json:"sources"`
+	SampleAvailable bool          `json:"sampleAvailable"`
+	Sources         []AkumaSource `json:"sources"`
 }
 
 // AkumaSourceMutationResponse is the response from source mutations.
 type AkumaSourceMutationResponse struct {
-	Status   string       `json:"status"`
-	SourceID string       `json:"sourceId,omitempty"`
-	Source   *AkumaSource `json:"source,omitempty"`
-	Tables   int          `json:"tables,omitempty"`
+	AlreadyExisted *bool        `json:"alreadyExisted,omitempty"`
+	Status         string       `json:"status"`
+	SourceID       string       `json:"sourceId,omitempty"`
+	Source         *AkumaSource `json:"source,omitempty"`
+	Tables         int          `json:"tables,omitempty"`
 }
 
 // AkumaSchemaResponse aliases the manual schema mutation response.
@@ -458,6 +556,7 @@ type AkumaConfirmedSemantic struct {
 
 // AkumaConfirmedDecodeColumn is a confirmed physical source column.
 type AkumaConfirmedDecodeColumn struct {
+	Kind         string `json:"kind,omitempty"`
 	SourceSchema string `json:"sourceSchema"`
 	SourceTable  string `json:"sourceTable"`
 	SourceColumn string `json:"sourceColumn"`
@@ -475,15 +574,16 @@ type AkumaConfirmedDecodeDrift struct {
 }
 
 // AkumaConfirmedDecodeTarget is a catalog-verified binding of a source column
-// to its lookup table. ScopeColumn is empty for a scopeless lookup.
+// to a lookup table or an inline dictionary. ScopeColumn is empty for a scopeless lookup.
 type AkumaConfirmedDecodeTarget struct {
+	Kind         string `json:"kind,omitempty"`
 	SourceSchema string `json:"sourceSchema"`
 	SourceTable  string `json:"sourceTable"`
 	SourceColumn string `json:"sourceColumn"`
-	LookupSchema string `json:"lookupSchema"`
-	LookupTable  string `json:"lookupTable"`
-	CodeColumn   string `json:"codeColumn"`
-	LabelColumn  string `json:"labelColumn"`
+	LookupSchema string `json:"lookupSchema,omitempty"`
+	LookupTable  string `json:"lookupTable,omitempty"`
+	CodeColumn   string `json:"codeColumn,omitempty"`
+	LabelColumn  string `json:"labelColumn,omitempty"`
 	ScopeColumn  string `json:"scopeColumn,omitempty"`
 }
 
@@ -517,24 +617,90 @@ type AkumaConfirmedDecodeCheck struct {
 
 // AkumaConfirmedDecodeWarning is an advisory, value-free Check warning.
 type AkumaConfirmedDecodeWarning struct {
-	Code                  string   `json:"code"`
-	AlternateLabelColumns []string `json:"alternateLabelColumns,omitempty"`
-	CompetingScopeCount   int      `json:"competingScopeCount,omitempty"`
+	Code                    string   `json:"code"`
+	AlternateLabelColumns   []string `json:"alternateLabelColumns,omitempty"`
+	UnusedDeclaredCodeCount int      `json:"unusedDeclaredCodeCount,omitempty"`
+	CompetingScopeCount     int      `json:"competingScopeCount,omitempty"`
 }
 
-// AkumaCheckConfirmedDecodeRequest names a source column and the lookup table
+// AkumaSuggestConfirmedDecodesRequest selects catalog discovery when all
+// identifiers are empty. Supply all three to request observed codes.
+type AkumaSuggestConfirmedDecodesRequest struct {
+	SourceSchema string      `json:"sourceSchema,omitempty"`
+	SourceTable  string      `json:"sourceTable,omitempty"`
+	SourceColumn string      `json:"sourceColumn,omitempty"`
+	Guardrails   *Guardrails `json:"guardrails,omitempty"`
+}
+
+type AkumaSuggestedLookupCandidate struct {
+	SourceSchema     string `json:"sourceSchema"`
+	SourceTable      string `json:"sourceTable"`
+	SourceColumn     string `json:"sourceColumn"`
+	LookupSchema     string `json:"lookupSchema"`
+	LookupTable      string `json:"lookupTable"`
+	CodeColumn       string `json:"codeColumn"`
+	LabelColumn      string `json:"labelColumn"`
+	ScopeColumn      string `json:"scopeColumn,omitempty"`
+	Reason           string `json:"reason"`
+	AlreadyConfirmed bool   `json:"alreadyConfirmed"`
+}
+
+type AkumaSuggestedInlineCandidate struct {
+	SourceSchema      string `json:"sourceSchema"`
+	SourceTable       string `json:"sourceTable"`
+	SourceColumn      string `json:"sourceColumn"`
+	SourceType        string `json:"sourceType"`
+	EstimatedDistinct int    `json:"estimatedDistinct"`
+	AlreadyConfirmed  bool   `json:"alreadyConfirmed"`
+}
+
+// AkumaSuggestConfirmedDecodesResponse carries candidates in discover mode.
+// In codes mode a refusal has an empty Codes slice and a RefusalReason.
+type AkumaSuggestConfirmedDecodesResponse struct {
+	Mode             string                          `json:"mode"`
+	LookupCandidates []AkumaSuggestedLookupCandidate `json:"lookupCandidates,omitempty"`
+	InlineCandidates []AkumaSuggestedInlineCandidate `json:"inlineCandidates,omitempty"`
+	SourceSchema     string                          `json:"sourceSchema,omitempty"`
+	SourceTable      string                          `json:"sourceTable,omitempty"`
+	SourceColumn     string                          `json:"sourceColumn,omitempty"`
+	SourceType       string                          `json:"sourceType,omitempty"`
+	AlreadyConfirmed *bool                           `json:"alreadyConfirmed,omitempty"`
+	Status           string                          `json:"status,omitempty"`
+	RefusalReason    string                          `json:"refusalReason,omitempty"`
+	Codes            []string                        `json:"codes,omitempty"`
+}
+
+// Preserve required empty arrays in the selected mode.
+func (r AkumaSuggestConfirmedDecodesResponse) MarshalJSON() ([]byte, error) {
+	type plain AkumaSuggestConfirmedDecodesResponse
+	if r.Mode == "discover" {
+		return json.Marshal(struct {
+			plain
+			Lookup []AkumaSuggestedLookupCandidate `json:"lookupCandidates"`
+			Inline []AkumaSuggestedInlineCandidate `json:"inlineCandidates"`
+		}{plain(r), r.LookupCandidates, r.InlineCandidates})
+	}
+	return json.Marshal(struct {
+		plain
+		Codes []string `json:"codes"`
+	}{plain(r), r.Codes})
+}
+
+// AkumaCheckConfirmedDecodeRequest names a source column and the lookup table or inline dictionary
 // that decodes it. Every identifier is one unqualified catalog name.
 type AkumaCheckConfirmedDecodeRequest struct {
-	SourceSchema    string      `json:"sourceSchema"`
-	SourceTable     string      `json:"sourceTable"`
-	SourceColumn    string      `json:"sourceColumn"`
-	LookupSchema    string      `json:"lookupSchema"`
-	LookupTable     string      `json:"lookupTable"`
-	CodeColumn      string      `json:"codeColumn"`
-	LabelColumn     string      `json:"labelColumn"`
-	ScopeColumn     string      `json:"scopeColumn,omitempty"`
-	CategoryOrScope *string     `json:"categoryOrScope,omitempty"`
-	Guardrails      *Guardrails `json:"guardrails,omitempty"`
+	Kind            string            `json:"kind,omitempty"`
+	SourceSchema    string            `json:"sourceSchema"`
+	SourceTable     string            `json:"sourceTable"`
+	SourceColumn    string            `json:"sourceColumn"`
+	LookupSchema    string            `json:"lookupSchema,omitempty"`
+	LookupTable     string            `json:"lookupTable,omitempty"`
+	CodeColumn      string            `json:"codeColumn,omitempty"`
+	LabelColumn     string            `json:"labelColumn,omitempty"`
+	ScopeColumn     string            `json:"scopeColumn,omitempty"`
+	CategoryOrScope *string           `json:"categoryOrScope,omitempty"`
+	CodeToMeaning   map[string]string `json:"codeToMeaning,omitempty"`
+	Guardrails      *Guardrails       `json:"guardrails,omitempty"`
 }
 
 // Check verdicts. Only DataCompatible stages a confirmable verification.
@@ -642,4 +808,151 @@ type AkumaConfirmedDecodeCodeError struct {
 	Error     string `json:"error"`
 	Code      string `json:"code"`
 	RequestID string `json:"request_id"`
+}
+
+type AkumaCurationInput struct {
+	EntityKind             string `json:"entityKind"`
+	EntityName             string `json:"entityName"`
+	DisplayName            string `json:"displayName,omitempty"`
+	ExcludedFromOnboarding *bool  `json:"excludedFromOnboarding,omitempty"`
+	ExcludedFromQueries    *bool  `json:"excludedFromQueries,omitempty"`
+}
+
+type AkumaCurationRule struct {
+	ID                     string `json:"id"`
+	EntityKind             string `json:"entityKind"`
+	EntityName             string `json:"entityName"`
+	DisplayName            string `json:"displayName"`
+	ExcludedFromOnboarding bool   `json:"excludedFromOnboarding"`
+	ExcludedFromQueries    bool   `json:"excludedFromQueries"`
+}
+
+type AkumaCurationResponse struct {
+	SourceID string              `json:"sourceId"`
+	Rules    []AkumaCurationRule `json:"rules"`
+}
+
+type AkumaCreateSavedQueryRequest struct {
+	Name        string `json:"name"`
+	SQL         string `json:"sql"`
+	Description string `json:"description,omitempty"`
+	Prompt      string `json:"prompt,omitempty"`
+	Favorite    *bool  `json:"favorite,omitempty"`
+}
+
+type AkumaUpdateSavedQueryRequest struct {
+	Name        *string `json:"name,omitempty"`
+	SQL         *string `json:"sql,omitempty"`
+	Description *string `json:"description,omitempty"`
+	Favorite    *bool   `json:"favorite,omitempty"`
+}
+
+type AkumaVerifySavedQueryRequest struct {
+	ExpectedSQLDigest string `json:"expectedSqlDigest,omitempty"`
+}
+
+type AkumaRunSavedQueryRequest struct {
+	ExpectedSQLDigest string `json:"expectedSqlDigest,omitempty"`
+	RequireVerified   *bool  `json:"requireVerified,omitempty"`
+	MaxRows           *int   `json:"maxRows,omitempty"`
+}
+
+type AkumaSavedQuery struct {
+	ID                           string  `json:"id"`
+	SourceID                     string  `json:"sourceId"`
+	Name                         string  `json:"name"`
+	Description                  string  `json:"description"`
+	Prompt                       string  `json:"prompt"`
+	SQL                          string  `json:"sql"`
+	SQLDigest                    string  `json:"sqlDigest"`
+	Dialect                      string  `json:"dialect"`
+	Favorite                     bool    `json:"favorite"`
+	VerificationStatus           string  `json:"verificationStatus"`
+	VerifiedBy                   string  `json:"verifiedBy"`
+	VerifiedAt                   *string `json:"verifiedAt"`
+	VerifiedSchemaRevision       *int    `json:"verifiedSchemaRevision"`
+	VerifiedConnectionGeneration *int    `json:"verifiedConnectionGeneration"`
+	InvalidatedReason            string  `json:"invalidatedReason"`
+	InvalidatedAt                *string `json:"invalidatedAt"`
+	LastRunAt                    *string `json:"lastRunAt"`
+	CreatedAt                    string  `json:"createdAt"`
+	UpdatedAt                    string  `json:"updatedAt"`
+}
+
+type AkumaSavedQueriesResponse struct {
+	SourceID string            `json:"sourceId"`
+	Queries  []AkumaSavedQuery `json:"queries"`
+}
+
+type AkumaSavedQueryRun struct {
+	AkumaSavedQuery
+	Rows      []map[string]any `json:"rows"`
+	Truncated bool             `json:"truncated"`
+}
+
+type AkumaCreateAlertRequest struct {
+	Name               string   `json:"name"`
+	TargetType         string   `json:"targetType"`
+	EndpointID         string   `json:"endpointId"`
+	Schedule           string   `json:"schedule"`
+	ConditionType      string   `json:"conditionType"`
+	SavedQueryID       string   `json:"savedQueryId,omitempty"`
+	MetricDefinitionID string   `json:"metricDefinitionId,omitempty"`
+	ThresholdValue     *float64 `json:"thresholdValue,omitempty"`
+	ValueColumn        string   `json:"valueColumn,omitempty"`
+	CooldownMinutes    *int     `json:"cooldownMinutes,omitempty"`
+}
+
+type AkumaUpdateAlertRequest struct {
+	Status string `json:"status"`
+}
+
+type AkumaEvaluateAlertRequest struct {
+	DryRun *bool `json:"dryRun,omitempty"`
+}
+
+type AkumaAlertRule struct {
+	ID                 string   `json:"id"`
+	SourceID           string   `json:"sourceId"`
+	Name               string   `json:"name"`
+	TargetType         string   `json:"targetType"`
+	EndpointID         string   `json:"endpointId"`
+	Schedule           string   `json:"schedule"`
+	ConditionType      string   `json:"conditionType"`
+	CooldownMinutes    int      `json:"cooldownMinutes"`
+	Status             string   `json:"status"`
+	PauseReason        *string  `json:"pauseReason"`
+	NextRunAt          string   `json:"nextRunAt"`
+	LastEvaluatedAt    *string  `json:"lastEvaluatedAt"`
+	LastTriggeredAt    *string  `json:"lastTriggeredAt"`
+	LastValue          *float64 `json:"lastValue"`
+	LastError          *string  `json:"lastError"`
+	CreatedAt          string   `json:"createdAt"`
+	UpdatedAt          string   `json:"updatedAt"`
+	SavedQueryID       string   `json:"savedQueryId,omitempty"`
+	MetricDefinitionID string   `json:"metricDefinitionId,omitempty"`
+	ThresholdValue     *float64 `json:"thresholdValue,omitempty"`
+	ValueColumn        string   `json:"valueColumn,omitempty"`
+}
+
+type AkumaAlertsResponse struct {
+	SourceID string           `json:"sourceId"`
+	Alerts   []AkumaAlertRule `json:"alerts"`
+}
+
+type AkumaAlertEvent struct {
+	ID               string   `json:"id"`
+	RuleID           string   `json:"ruleId"`
+	Status           string   `json:"status"`
+	Value            *float64 `json:"value"`
+	Matched          bool     `json:"matched"`
+	Reason           *string  `json:"reason"`
+	CreatedAt        string   `json:"createdAt"`
+	DeliveryStatus   *string  `json:"deliveryStatus"`
+	Attempts         int      `json:"attempts"`
+	LastResponseCode *int     `json:"lastResponseCode"`
+}
+
+type AkumaAlertEventsResponse struct {
+	Events []AkumaAlertEvent `json:"events"`
 }

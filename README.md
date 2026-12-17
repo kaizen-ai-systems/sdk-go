@@ -138,15 +138,51 @@ provenance and Kai confirmed meanings, and branch on `Status`: `completed`,
 `needs_clarification` (answer with `ConsumeClarification`), `rejected`, or
 `abstained`. Treat any other status as not completed.
 
-### Kai v1: confirmed meanings (PostgreSQL)
+### Tenant scoping (PostgreSQL only) and unanswered questions
 
-Kai lets a source owner confirm what a coded column means by naming the lookup
-table that decodes it. The routes are off unless the Kaizen API has confirmed
+Use a database-backed owner key on your backend with tenant scoping enabled.
+This example assumes a connected source with a text `org_id` column. Set the
+policy once. Replacing or deleting it invalidates outstanding tokens. Mint a
+token for the authenticated organization when starting its session.
+
+```go
+sourceID := "your-source-uuid"
+column, kind, tenant := "org_id", "text", "org_a"
+_, err := client.Akuma.UpsertTenantPolicy(ctx, sourceID, &kaizen.AkumaTenantPolicyInput{
+    Mode: "column_scope", TenantColumn: &column, TenantValueType: &kind,
+})
+if err != nil { panic(err) }
+
+issued, err := client.Akuma.MintTenantToken(ctx, sourceID, &kaizen.AkumaTenantTokenRequest{
+    TenantValue: &tenant,
+})
+if err != nil { panic(err) }
+scope := "scoped"
+report, err := client.Akuma.ListUnansweredQuestions(ctx, sourceID,
+    &kaizen.AkumaListUnansweredQuestionsRequest{Scope: &scope})
+if err != nil { panic(err) }
+fmt.Println(issued.ExpiresAt, report.TotalUnanswered)
+```
+
+Use `GetTenantPolicy` to read the policy and `DeleteTenantPolicy` to remove it.
+Pass `issued.Token` (a `kzt_v1.` token) as `KAIZEN_API_KEY` to the tenant's MCP
+process. It exposes only `akuma.query_interactive`. Completed queries can
+include a `tenantScope` receipt. Present no answer for `abstained`. The owner
+report withholds sample prompts for groups containing tenant events.
+
+### Kai v1: confirmed meanings (PostgreSQL and MySQL 8.0.17+)
+
+Kai lets a source owner confirm what a coded column means using a lookup table
+or an inline dictionary. The routes are off unless the Kaizen API has confirmed
 meanings enabled (otherwise they return 404) and require a dashboard-created
-DB-backed API key. v1 covers PostgreSQL sources with full admission and at most
-100 tables. A lookup may hold at most 24 in-scope lookup rows: every row of the
-lookup table in the checked scope counts (the whole table when no scope is
-given), including rows with a null code or label.
+DB-backed API key. Use a live PostgreSQL or MySQL 8.0.17+ source with full admission
+and at most 100 tables. For MySQL, use InnoDB base tables and supply database
+names in the schema fields in place of the example's `public`. A lookup can have up to 250 rows in the checked scope, including
+rows with a null code or label. Without a scope, the whole table counts.
+
+For an inline Check, set `Kind` to `"inline_dictionary"` and supply `CodeToMeaning`
+with 1–100 string pairs. Omit the lookup and scope fields. Every non-null
+source code must be covered. Review unused codes in the preview before confirming.
 
 ```go
 sourceID := "your-source-uuid"
@@ -221,7 +257,7 @@ for _, drift := range listing.Drifted {
 }
 ```
 
-`DataCompatible` means the lookup table fits the live data; it does not mean
+`DataCompatible` means the mapping fits the live data; it does not mean
 the meaning is the right one. Its `Warnings` can name other label columns that
 also decode the column and count competing scopes (`rival_scan_passing`), or
 report that the competing-meaning scan did not finish (`rival_scan_incomplete`,

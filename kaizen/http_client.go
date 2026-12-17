@@ -38,13 +38,28 @@ func (c *httpClient) request(ctx context.Context, method, path string, body inte
 // headers (e.g., Idempotency-Key on the Akuma clarification consume path).
 // Empty values are skipped so callers can pass unconditional maps.
 func (c *httpClient) requestWithHeaders(ctx context.Context, method, path string, body interface{}, headers map[string]string) ([]byte, error) {
+	return c.doRequest(ctx, method, path, body, headers, false)
+}
+
+func (c *httpClient) deleteNoContent(ctx context.Context, path string) error {
+	_, err := c.doRequest(ctx, http.MethodDelete, path, nil, nil, true)
+	return err
+}
+
+func (c *httpClient) doRequest(ctx context.Context, method, path string, body interface{}, headers map[string]string, expectNoContent bool) ([]byte, error) {
 	var bodyReader io.Reader
 	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		if _, check := body.(*AkumaCheckConfirmedDecodeRequest); check {
+			// HTML escapes can push a valid inline dictionary past Check's 64 KiB limit.
+			enc.SetEscapeHTML(false)
+		}
+		if err := enc.Encode(body); err != nil {
 			return nil, fmt.Errorf("marshal request body: %w", err)
 		}
-		bodyReader = bytes.NewReader(data)
+		// Keep the previous compact wire format without Encoder's trailing newline.
+		bodyReader = bytes.NewReader(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
 	}
 
 	baseURL, apiKey := c.snapshotConfig()
@@ -119,6 +134,12 @@ func (c *httpClient) requestWithHeaders(ctx context.Context, method, path string
 		}
 	}
 
+	if expectNoContent && (resp.StatusCode != http.StatusNoContent || len(respBody) != 0) {
+		return nil, &KaizenError{
+			Message: "expected HTTP 204 with an empty body", Status: resp.StatusCode,
+			Code: "INVALID_RESPONSE", RequestID: requestID,
+		}
+	}
 	return respBody, nil
 }
 

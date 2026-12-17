@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -775,6 +776,48 @@ func TestAkumaSourceAdmissionMetadataJSON(t *testing.T) {
 	}
 }
 
+type sampleSourceTransport http.HandlerFunc
+
+func (handle sampleSourceTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	handle(w, r)
+	return w.Result(), nil
+}
+
+func TestAkumaClientSampleSource(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			client := NewClient(&ClientConfig{BaseURL: "https://example.invalid", APIKey: "test"})
+			client.http.httpClient.Transport = sampleSourceTransport(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /v1/akuma/sources":
+					fmt.Fprint(w, `{"sources":[{"id":"sample","isSample":true}],"sampleAvailable":true}`)
+				case "POST /v1/akuma/sources/sample":
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body == nil || len(body) != 0 {
+						t.Errorf("expected empty object, got %v (%v)", body, err)
+					}
+					if !existing {
+						w.WriteHeader(http.StatusCreated)
+					}
+					fmt.Fprintf(w, `{"sourceId":"sample","source":{"id":"sample","isSample":true},"alreadyExisted":%t}`, existing)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			opened, err := client.Akuma.CreateSampleSource(context.Background())
+			if err != nil || opened.SourceID != "sample" || opened.Source == nil || !opened.Source.IsSample ||
+				opened.AlreadyExisted == nil || *opened.AlreadyExisted != existing {
+				t.Fatalf("create sample: %+v, %v", opened, err)
+			}
+			list, err := client.Akuma.ListSources(context.Background())
+			if err != nil || !list.SampleAvailable || len(list.Sources) != 1 || !list.Sources[0].IsSample || list.Sources[0].ID != opened.SourceID {
+				t.Fatalf("list sources: %+v, %v", list, err)
+			}
+		})
+	}
+}
+
 func TestAkumaClientCreateSource(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/akuma/sources" {
@@ -1152,8 +1195,8 @@ func TestAkumaConfirmedDecodeTransportAndTypes(t *testing.T) {
 	ctx := context.Background()
 	const sourceID = "src/1 x"
 
-	checkReq := &AkumaCheckConfirmedDecodeRequest{SourceSchema: "public", SourceTable: "orders", SourceColumn: "status_code",
-		LookupSchema: "public", LookupTable: "status_codes", CodeColumn: "code", LabelColumn: "label", Guardrails: &Guardrails{ReadOnly: true}}
+	checkReq := akumaLookupCheckRequest()
+	checkReq.Guardrails = &Guardrails{ReadOnly: true}
 	check, err := client.Akuma.CheckConfirmedDecode(ctx, sourceID, checkReq)
 	if err != nil {
 		t.Fatal(err)
@@ -1203,14 +1246,31 @@ func TestAkumaConfirmedDecodeTransportAndTypes(t *testing.T) {
 	}
 }
 
+func akumaLookupCheckRequest() *AkumaCheckConfirmedDecodeRequest {
+	return &AkumaCheckConfirmedDecodeRequest{
+		SourceSchema: "public", SourceTable: "orders", SourceColumn: "status_code",
+		LookupSchema: "public", LookupTable: "status_codes", CodeColumn: "code", LabelColumn: "label",
+	}
+}
+
 func TestAkumaConfirmedDecodeRequiresFields(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := NewClient(&ClientConfig{BaseURL: "https://example.invalid", APIKey: "test"})
+	client.http.httpClient.Transport = sampleSourceTransport(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("no request may be sent: %s %s", r.Method, r.URL.EscapedPath())
-	}))
-	defer server.Close()
-	client := NewClient(&ClientConfig{BaseURL: server.URL, APIKey: "test"})
+	})
 	ctx := context.Background()
-	checkReq := &AkumaCheckConfirmedDecodeRequest{SourceSchema: "public"}
+	checkReq := akumaLookupCheckRequest()
+	for _, kind := range []string{"", "lookup_table"} {
+		for _, field := range []string{"SourceSchema", "SourceTable", "SourceColumn", "LookupSchema", "LookupTable", "CodeColumn", "LabelColumn"} {
+			req := akumaLookupCheckRequest()
+			req.Kind = kind
+			reflect.ValueOf(req).Elem().FieldByName(field).SetString("  ")
+			var apiErr *KaizenError
+			if _, err := client.Akuma.CheckConfirmedDecode(ctx, "s1", req); !errors.As(err, &apiErr) || apiErr.Code != "INVALID_REQUEST" {
+				t.Errorf("kind %q, blank %s: %v", kind, field, err)
+			}
+		}
+	}
 	calls := map[string]func() error{
 		"check empty source": func() error { _, err := client.Akuma.CheckConfirmedDecode(ctx, " ", checkReq); return err },
 		"check nil request":  func() error { _, err := client.Akuma.CheckConfirmedDecode(ctx, "s1", nil); return err },
@@ -1346,12 +1406,12 @@ func TestAkumaClientQueryInteractiveRejectedRefusesConfirmedClaims(t *testing.T)
 // akumaConfirmedDecodeBodyClient answers every request with status and body.
 func akumaConfirmedDecodeBodyClient(t *testing.T, status int, body string) *Client {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := NewClient(&ClientConfig{BaseURL: "https://example.invalid", APIKey: "test"})
+	client.http.httpClient.Transport = sampleSourceTransport(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
-	}))
-	t.Cleanup(server.Close)
-	return NewClient(&ClientConfig{BaseURL: server.URL, APIKey: "test"})
+	})
+	return client
 }
 
 const (
@@ -1366,7 +1426,7 @@ func akumaCompatibleCheckFixture(replace, with string) string {
 }
 
 func TestAkumaCheckConfirmedDecodeRequiresVerdictMembers(t *testing.T) {
-	checkReq := &AkumaCheckConfirmedDecodeRequest{SourceSchema: "public"}
+	checkReq := akumaLookupCheckRequest()
 	for name, body := range map[string]string{
 		"missing expectedActiveVersion":  akumaCompatibleCheckFixture(`"expectedActiveVersion":0,`, ""),
 		"null expectedActiveVersion":     akumaCompatibleCheckFixture(`"expectedActiveVersion":0`, `"expectedActiveVersion":null`),
@@ -1474,6 +1534,8 @@ func TestAkumaConfirmedDecodeListAndMutationRequireBodies(t *testing.T) {
 		"zero supersededVersion":     summary(`"supersededVersion":null`, `"supersededVersion":0`),
 		"bool supersededVersion":     summary(`"supersededVersion":null`, `"supersededVersion":true`),
 		"fraction supersededVersion": summary(`"supersededVersion":null`, `"supersededVersion":1.5`),
+		"duplicate summary":          summary(`"confirmedDecode":`, `"confirmedDecode":{},"confirmedDecode":`),
+		"duplicate target":           summary(`"target":`, `"target":{},"tar\u0067et":`),
 		// Wire keys are exact and case-sensitive.
 		"cased version":       summary(`"version":2`, `"Version":2`),
 		"cased state":         summary(`"state":"human_confirmed"`, `"State":"human_confirmed"`),
@@ -1514,6 +1576,7 @@ func TestAkumaConfirmedDecodeListAndMutationRequireBodies(t *testing.T) {
 		"empty object":      `{}`,
 		"missing drifted":   `{"active":[]}`,
 		"null active":       `{"active":null,"drifted":[]}`,
+		"duplicate active":  `{"active":[],"active":[],"drifted":[]}`,
 		"incomplete active": `{"active":[{"id":"d1"}],"drifted":[]}`,
 		"zero version":      `{"active":[` + strings.Replace(active, `"version":1`, `"version":0`, 1) + `],"drifted":[]}`,
 		"missing selection": `{"active":[` + strings.Replace(active, `"codeToMeaning":{"A":"Active"}`, `"codeToMeaning":null`, 1) + `],"drifted":[]}`,
@@ -1583,7 +1646,7 @@ func TestAkumaConfirmedDecodeTypesRoundTripWireJSON(t *testing.T) {
 	}
 	assertAkumaJSONRoundTrip(t, off, resp)
 
-	checkReq := &AkumaCheckConfirmedDecodeRequest{SourceSchema: "public"}
+	checkReq := akumaLookupCheckRequest()
 	// (c) DataCompatible keeps expectedActiveVersion 0 and warnings [].
 	compatible := akumaCompatibleCheckFixture("", "")
 	check, err := akumaConfirmedDecodeBodyClient(t, http.StatusOK, compatible).Akuma.CheckConfirmedDecode(context.Background(), "s1", checkReq)
@@ -1597,4 +1660,646 @@ func TestAkumaConfirmedDecodeTypesRoundTripWireJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertAkumaJSONRoundTrip(t, refused, check)
+}
+
+func TestAkumaConfirmedDecodeColumnKindPresence(t *testing.T) {
+	column := &AkumaConfirmedDecodeColumn{Kind: "inline_dictionary", SourceSchema: "public", SourceTable: "orders", SourceColumn: "status_code"}
+	for _, kind := range []string{`null`, `"lookup_table"`} {
+		raw := `{"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","kind":` + kind + `}`
+		if akumaValidColumn(column, json.RawMessage(raw)) {
+			t.Errorf("typed inline kind accepted inconsistent raw kind %s", raw)
+		}
+	}
+	for kind, valid := range map[string]bool{"": true, `"kind":"lookup_table",`: true, `"kind":"inline_dictionary",`: true,
+		`"kind":"inline_dictionary","kind":null,`: false, `"source\u0053chema":"other",`: false,
+		`"kind":"inline_dictionary","categoryOrScope":null,`: false, `"kind":"inline_dictionary","categoryOrScope":"x",`: false,
+		`"kind":null,`: false, `"kind":"",`: false, `"kind":"other",`: false} {
+		target := `{` + kind + `"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code"}`
+		_, ok := akumaDecodeDrift(json.RawMessage(`{"reason":"schema_drifted","target":` + target + `}`))
+		if ok != valid {
+			t.Errorf("drift kind %q accepted = %t", kind, ok)
+		}
+		_, err := decodeAkumaConfirmedDecodeMutation([]byte(`{"confirmedDecode":{"id":"d1","sourceId":"s1","version":1,"supersededVersion":null,"state":"human_confirmed","replayed":false,"target":` + target + `,"confirmedAt":"now","digests":` + akumaDigestsFixture + `}}`))
+		if (err == nil) != valid {
+			t.Errorf("mutation kind %q: %v", kind, err)
+		}
+	}
+}
+
+func TestAkumaConfirmedDecodePairLimits(t *testing.T) {
+	ctx := context.Background()
+	const inline = `{"kind":"inline_dictionary","sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code"}`
+	for _, tc := range []struct {
+		target string
+		limit  int
+	}{{akumaTargetFixture, 250}, {inline, 100}} {
+		for _, count := range []int{0, 1, tc.limit, tc.limit + 1} {
+			pairs := make(map[string]string)
+			for i := 0; i < count; i++ {
+				pairs[fmt.Sprint(i)] = fmt.Sprintf("State %d", i)
+			}
+			req := akumaLookupCheckRequest()
+			if tc.target == inline {
+				req = &AkumaCheckConfirmedDecodeRequest{Kind: "inline_dictionary", SourceSchema: "public", SourceTable: "orders", SourceColumn: "status_code", CodeToMeaning: pairs}
+			}
+			invalid := count == 0 || count > tc.limit
+			data, err := json.Marshal(pairs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := strings.Replace(akumaCompatibleCheckFixture(akumaTargetFixture, tc.target), `{"A":"Active"}`, string(data), 1)
+			listed := `{"active":[{"id":"id","version":1,"confirmedAt":"now","target":` + tc.target +
+				`,"selection":{"categoryOrScope":null,"codeToMeaning":` + string(data) + `},"digests":` + akumaDigestsFixture + `}],"drifted":[]}`
+			checkClient := akumaConfirmedDecodeBodyClient(t, http.StatusOK, body)
+			listClient := akumaConfirmedDecodeBodyClient(t, http.StatusOK, listed)
+			var apiErr *KaizenError
+			if invalid && tc.target == inline {
+				if _, err := checkClient.Akuma.CheckConfirmedDecode(ctx, "s", req); !errors.As(err, &apiErr) || apiErr.Code != "INVALID_REQUEST" {
+					t.Fatalf("%d-pair inline request: %v", count, err)
+				}
+				req.CodeToMeaning = map[string]string{"1": "Open"}
+			}
+			check, checkErr := checkClient.Akuma.CheckConfirmedDecode(ctx, "s", req)
+			list, listErr := listClient.Akuma.ListConfirmedDecodes(ctx, "s")
+			if invalid {
+				for _, err := range []error{checkErr, listErr} {
+					if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+						t.Fatalf("%d pairs: expected invalid response, got %v", len(pairs), err)
+					}
+				}
+			} else if checkErr != nil || listErr != nil || !reflect.DeepEqual(check.Preview.CodeToMeaning, pairs) ||
+				len(list.Active) != 1 || !reflect.DeepEqual(list.Active[0].Selection.CodeToMeaning, pairs) {
+				t.Fatalf("%d pairs: Check %v, List %v", len(pairs), checkErr, listErr)
+			}
+		}
+	}
+}
+
+func TestAkumaCheckConfirmedDecodeInlineWireSize(t *testing.T) {
+	pairs := make(map[string]string)
+	for i := 0; i < 100; i++ {
+		pairs[fmt.Sprintf("%02d", i)+strings.Repeat("&", 62)] = "<" + strings.Repeat("&", 126) + ">"
+	}
+	req := &AkumaCheckConfirmedDecodeRequest{Kind: "inline_dictionary", SourceSchema: "public",
+		SourceTable: "orders", SourceColumn: "status_code", CodeToMeaning: pairs}
+	const maxBody = 64 << 10
+	escaped, err := json.Marshal(req)
+	if err != nil || len(escaped) <= maxBody {
+		t.Fatalf("fixture must exceed 64 KiB with HTML escaping: %d bytes, %v", len(escaped), err)
+	}
+	client := NewClient(&ClientConfig{BaseURL: "https://example.invalid", APIKey: "test"})
+	client.http.httpClient.Transport = sampleSourceTransport(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || len(body) >= maxBody/2 {
+			t.Fatalf("inline Check sent %d bytes, want under 32 KiB: %v", len(body), err)
+		}
+		var sent AkumaCheckConfirmedDecodeRequest
+		if err := json.Unmarshal(body, &sent); err != nil || !reflect.DeepEqual(&sent, req) {
+			t.Fatalf("inline request changed in transit: %v", err)
+		}
+		t.Logf("wire size %d bytes, HTML-escaped size %d bytes", len(body), len(escaped))
+		fmt.Fprint(w, `{"verdict":"Inconclusive","reason":"insufficient_support","failedCheck":"minimum_support","checks":[]}`)
+	})
+	if _, err := client.Akuma.CheckConfirmedDecode(context.Background(), "s", req); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAkumaInlineConfirmedDecode(t *testing.T) {
+	const target = `{"kind":"inline_dictionary","sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code"}`
+	body := strings.Replace(akumaCompatibleCheckFixture(akumaTargetFixture, target), `"warnings":[]`, `"warnings":[{"code":"unused_declared_codes","unusedDeclaredCodeCount":1}]`, 1)
+	const listed = `{"active":[{"id":"id","version":1,"confirmedAt":"now","target":` + target + `,"selection":{"categoryOrScope":null,"codeToMeaning":{"A":"Active"}},"digests":` + akumaDigestsFixture + `}],"drifted":[]}`
+	client := NewClient(&ClientConfig{BaseURL: "https://example.invalid", APIKey: "test"})
+	calls := 0
+	client.http.httpClient.Transport = sampleSourceTransport(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if r.Method == http.MethodGet {
+			fmt.Fprint(w, listed)
+			return
+		}
+		var sent map[string]any
+		if json.NewDecoder(r.Body).Decode(&sent) != nil || len(sent) != 5 || sent["kind"] != "inline_dictionary" || sent["codeToMeaning"] == nil {
+			t.Errorf("unexpected payload: %v", sent)
+		}
+		fmt.Fprint(w, body)
+	})
+	ctx := context.Background()
+	req := &AkumaCheckConfirmedDecodeRequest{Kind: "inline_dictionary", SourceSchema: "public", SourceTable: "orders", SourceColumn: "status_code", CodeToMeaning: map[string]string{"A": "Active"}}
+	out, err := client.Akuma.CheckConfirmedDecode(ctx, "s", req)
+	if err != nil || out.Target.Kind != req.Kind || out.Warnings[0].UnusedDeclaredCodeCount != 1 {
+		t.Fatalf("check: %+v %v", out, err)
+	}
+	for _, field := range []string{"LookupSchema", "LookupTable", "CodeColumn", "LabelColumn", "ScopeColumn"} {
+		mixed := *out.Target
+		reflect.ValueOf(&mixed).Elem().FieldByName(field).SetString("stale")
+		if akumaValidTarget(&mixed, json.RawMessage(target)) {
+			t.Errorf("accepted typed inline target with %s", field)
+		}
+	}
+	list, err := client.Akuma.ListConfirmedDecodes(ctx, "s")
+	if err != nil || list.Active[0].Target.Kind != req.Kind {
+		t.Fatalf("list: %+v %v", list, err)
+	}
+	badCount := strings.Replace(body, `Count":1`, `Count":0`, 1)
+	if _, err := akumaConfirmedDecodeBodyClient(t, http.StatusOK, badCount).Akuma.CheckConfirmedDecode(ctx, "s", req); err == nil {
+		t.Error("accepted zero unused code count")
+	}
+	for _, edit := range [][2]string{
+		{`"target":`, `"target":{"lookupTable":"statuses"},"target":`},
+		{`"target":`, `"target":` + target + `,"tar\u0067et":`},
+		{`"codeToMeaning":`, `"codeToMeaning":{"B":"Blocked"},"codeToMeaning":`},
+		{`"codeToMeaning":`, `"codeToMeaning":{"A":"Pending"},"codeTo\u004deaning":`},
+		{`"kind":`, `"lookupTable":"","kind":`},
+		{`"kind":`, `"categoryOrScope":null,"kind":`},
+		{`"kind":`, `"categoryOrScope":"x","kind":`},
+		{`"kind":"inline_dictionary"`, `"kind":"inline_dictionary","kind":null`},
+		{`"sourceTable":`, `"sourceTable":"other","source\u0054able":`},
+		{`{"A":"Active"}`, `{"\uD800":"Pending","\uFFFD":"Paid"}`},
+		{`{"A":"Active"}`, `{"A":"Pending","\u0041":"Paid"}`},
+		{`"Active"`, `"\uDC00"`},
+		{`"Active"`, `"\uD800\u0041"`},
+		{`"Active"`, "\"bad\xff\""},
+		{`"A"`, "\"\xff\""},
+	} {
+		checkClient := akumaConfirmedDecodeBodyClient(t, http.StatusOK, strings.Replace(body, edit[0], edit[1], 1))
+		listClient := akumaConfirmedDecodeBodyClient(t, http.StatusOK, strings.Replace(listed, edit[0], edit[1], 1))
+		var apiErr *KaizenError
+		if _, err := checkClient.Akuma.CheckConfirmedDecode(ctx, "s", req); !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+			t.Errorf("malformed inline Check %q: %v", edit[1], err)
+		}
+		if _, err := listClient.Akuma.ListConfirmedDecodes(ctx, "s"); !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+			t.Errorf("malformed inline List %q: %v", edit[1], err)
+		}
+	}
+	body = strings.Replace(body, `{"A":"Active"}`, `{"\uD83D\uDE00":"\uFFFD","�":"\\uD800"}`, 1)
+	out, err = client.Akuma.CheckConfirmedDecode(ctx, "s", req)
+	if err != nil || out.Preview.CodeToMeaning["😀"] != "�" || out.Preview.CodeToMeaning["�"] != `\uD800` {
+		t.Fatalf("valid Unicode dictionary: %+v %v", out, err)
+	}
+	beforeInvalid := calls
+	empty := ""
+	req.CategoryOrScope = &empty
+	if _, err := client.Akuma.CheckConfirmedDecode(ctx, "s", req); err == nil || calls != beforeInvalid {
+		t.Error("inline with explicit empty scope reached transport")
+	}
+	req.CategoryOrScope = nil
+	req.LookupTable = "lookup"
+	if _, err := client.Akuma.CheckConfirmedDecode(ctx, "s", req); err == nil || calls != beforeInvalid {
+		t.Error("mixed request reached transport")
+	}
+	req = akumaLookupCheckRequest()
+	req.CodeToMeaning = map[string]string{"A": "Active"}
+	if _, err := client.Akuma.CheckConfirmedDecode(ctx, "s", req); err == nil || calls != beforeInvalid {
+		t.Error("lookup with dictionary reached transport")
+	}
+	for _, kind := range []string{"", "lookup_table"} {
+		req.Kind, req.CodeToMeaning = kind, map[string]string{}
+		if _, err := client.Akuma.CheckConfirmedDecode(ctx, "s", req); err == nil || calls != beforeInvalid {
+			t.Error("lookup with empty dictionary reached transport")
+		}
+	}
+	for _, proof := range []string{"proven_inline_case", "proven_inline_case_and_literal"} {
+		got, ok := akumaDecodeConfirmedSemantic(json.RawMessage(`{"id":"i","version":1,"sourceSchema":"s","sourceTable":"t","sourceColumn":"c","proofKind":"` + proof + `","confirmedBy":"u","confirmedAt":"now","promotionRecordDigest":"p"}`))
+		if !ok || got.ProofKind != proof {
+			t.Errorf("proof: %+v", got)
+		}
+	}
+}
+
+func TestAkumaSuggestConfirmedDecodes(t *testing.T) {
+	client := NewClient(&ClientConfig{BaseURL: "https://example.invalid", APIKey: "test"})
+	const col = `"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code"`
+	const discovery = `{"mode":"discover","lookupCandidates":[{` + col + `,"lookupSchema":"public","lookupTable":"statuses","codeColumn":"id","labelColumn":"name","reason":"foreign_key","alreadyConfirmed":true}],"inlineCandidates":[{` + col + `,"sourceType":"integer","estimatedDistinct":0,"alreadyConfirmed":false}]}`
+	const success = `{"mode":"codes","status":"ok",` + col + `,"sourceType":"integer","alreadyConfirmed":false,"codes":["1","2"]}`
+	const refusal = `{"mode":"codes","status":"refused","refusalReason":"policy_denied","codes":[]}`
+	req := &AkumaSuggestConfirmedDecodesRequest{SourceSchema: "public", SourceTable: "orders", SourceColumn: "status_code"}
+	ctx := context.Background()
+	body, want := discovery, "{}"
+	calls := 0
+	client.http.httpClient.Transport = sampleSourceTransport(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || string(raw) != want || r.Method != "POST" || r.URL.EscapedPath() != "/v1/akuma/sources/s%2F1/confirmed-decodes/suggest" {
+			t.Errorf("request %s %s %s", r.Method, r.URL, raw)
+		}
+		_, _ = w.Write([]byte(body))
+	})
+	out, err := client.Akuma.SuggestConfirmedDecodes(ctx, "s/1", nil)
+	if err != nil || !out.LookupCandidates[0].AlreadyConfirmed || out.InlineCandidates[0].EstimatedDistinct != 0 {
+		t.Fatalf("discovery %+v %v", out, err)
+	}
+	want, body = "{"+col+"}", success
+	out, err = client.Akuma.SuggestConfirmedDecodes(ctx, "s/1", req)
+	if err != nil || !reflect.DeepEqual(out.Codes, []string{"1", "2"}) || out.AlreadyConfirmed == nil || *out.AlreadyConfirmed {
+		t.Fatalf("codes %+v %v", out, err)
+	}
+	body = refusal
+	out, err = client.Akuma.SuggestConfirmedDecodes(ctx, "s/1", req)
+	if err != nil || out.RefusalReason != "policy_denied" || out.Codes == nil {
+		t.Fatalf("refusal %+v %v", out, err)
+	}
+	if raw, err := json.Marshal(out); err != nil || !strings.Contains(string(raw), `"codes":[]`) {
+		t.Fatal("lost empty refusal array")
+	}
+	if _, err := client.Akuma.SuggestConfirmedDecodes(ctx, "s/1", &AkumaSuggestConfirmedDecodesRequest{SourceTable: "orders"}); err == nil || calls != 3 {
+		t.Fatal("sent partial request")
+	}
+	for _, invalid := range []string{strings.Replace(refusal, "[]", `["private"]`, 1), strings.Replace(success, `"alreadyConfirmed":false`, `"alreadyConfirmed":null`, 1), discovery} {
+		var apiErr *KaizenError
+		if _, err := akumaConfirmedDecodeBodyClient(t, 200, invalid).Akuma.SuggestConfirmedDecodes(ctx, "s", req); !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+			t.Fatal("accepted invalid codes response")
+		}
+	}
+	if _, err := akumaConfirmedDecodeBodyClient(t, 200, strings.Replace(discovery, `"estimatedDistinct":0,`, "", 1)).Akuma.SuggestConfirmedDecodes(ctx, "s", nil); err == nil {
+		t.Fatal("accepted missing estimate")
+	}
+}
+
+const (
+	tenantPolicyJSON  = `{"sourceId":"s","policyRevision":2,"mode":"column_scope","tenantColumn":"org_id","tenantValueType":"text","rlsSessionSetting":"app.org_id","tenantSchemaPrefix":null,"allowedTables":[],"sharedReferenceTables":[],"sharedReferenceSchemas":[],"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z"}`
+	schemaPolicyJSON  = `{"sourceId":"s","policyRevision":3,"mode":"schema_per_tenant","tenantColumn":null,"tenantValueType":null,"rlsSessionSetting":null,"tenantSchemaPrefix":"org_","allowedTables":[],"sharedReferenceTables":[],"sharedReferenceSchemas":[],"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z"}`
+	tenantTokenJSON   = `{"sourceId":"s","mode":"column_scope","policyRevision":2,"token":"kzt_v1.example","expiresAt":"2026-01-02T01:00:00Z"}`
+	tenantReceiptJSON = `{"mode":"column_ast","verified":true,"scopedTables":1,"sharedReferenceTables":0,"rlsArmed":false,"checker":"sql_parser_pg+db_txn"}`
+	unansweredJSON    = `{"sourceId":"s","window":"24h","totalUnanswered":2,"questions":[{"promptSha256":"a","count":1,"distinctTenantCount":1,"reason":"tenant_scope_unproven","scoped":true,"lastSeenAt":"2026-01-02T00:00:00Z","samplePrompt":null},{"promptSha256":"b","count":1,"distinctTenantCount":0,"reason":"model_abstained","scoped":false,"lastSeenAt":"2026-01-02T00:00:00Z","samplePrompt":"Sales?"}]}`
+)
+
+func TestAkumaTenantRequests(t *testing.T) {
+	ctx := context.Background()
+	client := NewClient(&ClientConfig{BaseURL: "https://example.invalid"})
+	const base = "/v1/akuma/sources/s%25/"
+	requests := []struct{ method, path, body, response string }{
+		{"GET", "tenant-policy", "", tenantPolicyJSON},
+		{"PUT", "tenant-policy", `{"mode":"column_scope","tenantColumn":"org_id","tenantValueType":"text","rlsSessionSetting":"app.org_id","allowedTables":["public.orders"]}`, tenantPolicyJSON},
+		{"POST", "tenant-tokens", `{"tenantValue":"a","ttlSeconds":60}`, tenantTokenJSON},
+		{"GET", "unanswered-questions?limit=100&scope=all&window=24h", "", unansweredJSON},
+		{"PUT", "tenant-policy", `{"mode":"schema_per_tenant","tenantSchemaPrefix":"org_"}`, schemaPolicyJSON},
+		{"PUT", "tenant-policy", `{"mode":"schema_per_tenant","tenantSchemaPrefix":"org_","sharedReferenceSchemas":["ref"]}`, schemaPolicyJSON},
+		{"POST", "tenant-tokens", `{"tenantSchema":"org_a","ttlSeconds":86400}`,
+			`{"sourceId":"s","mode":"schema_per_tenant","policyRevision":3,"token":"kzt_v1.example","expiresAt":"2026-01-03T00:00:00Z"}`},
+		{"GET", "unanswered-questions", "", `{"sourceId":"s","window":"7d","totalUnanswered":0,"questions":[]}`},
+		{"DELETE", "tenant-policy", "", ""},
+	}
+	client.http.httpClient.Transport = sampleSourceTransport(func(w http.ResponseWriter, r *http.Request) {
+		want := requests[0]
+		requests = requests[1:]
+		var body []byte
+		if r.Body != nil {
+			var err error
+			body, err = io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if r.Method != want.method || r.URL.RequestURI() != base+want.path || string(body) != want.body {
+			t.Fatalf("unexpected %s %s %s", r.Method, r.URL, body)
+		}
+		if want.response == "" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		fmt.Fprint(w, want.response)
+	})
+	a := client.Akuma
+	p, err := a.GetTenantPolicy(ctx, "s%")
+	if err != nil || p.PolicyRevision != 2 || *p.TenantColumn != "org_id" || p.TenantSchemaPrefix != nil {
+		t.Fatalf("get: %+v %v", p, err)
+	}
+	assertAkumaJSONRoundTrip(t, tenantPolicyJSON, p)
+	p.AllowedTables = []string{"public.orders"}
+	if _, err = a.UpsertTenantPolicy(ctx, "s%", &p.AkumaTenantPolicyInput); err != nil {
+		t.Fatal(err)
+	}
+	value, ttl := "a", 60
+	token, err := a.MintTenantToken(ctx, "s%", &AkumaTenantTokenRequest{TenantValue: &value, TTLSeconds: &ttl})
+	if err != nil || token.Token != "kzt_v1.example" {
+		t.Fatalf("mint: %+v %v", token, err)
+	}
+	window, scope, limit := "24h", "all", 100
+	out, err := a.ListUnansweredQuestions(ctx, "s%", &AkumaListUnansweredQuestionsRequest{Window: &window, Scope: &scope, Limit: &limit})
+	if err != nil || out.TotalUnanswered != 2 || len(out.Questions) != 2 || out.Questions[0].SamplePrompt != nil || *out.Questions[1].SamplePrompt != "Sales?" {
+		t.Fatalf("questions: %+v %v", out, err)
+	}
+	assertAkumaJSONRoundTrip(t, unansweredJSON, out)
+	prefix, schema, maximum := "org_", "org_a", 86400
+	p, err = a.UpsertTenantPolicy(ctx, "s%", &AkumaTenantPolicyInput{Mode: "schema_per_tenant", TenantSchemaPrefix: &prefix})
+	if err != nil || p.TenantColumn != nil || p.TenantSchemaPrefix == nil || *p.TenantSchemaPrefix != prefix {
+		t.Fatalf("schema policy: %+v %v", p, err)
+	}
+	assertAkumaJSONRoundTrip(t, schemaPolicyJSON, p)
+	p.SharedReferenceSchemas = []string{"ref"}
+	if _, err = a.UpsertTenantPolicy(ctx, "s%", &p.AkumaTenantPolicyInput); err != nil {
+		t.Fatal(err)
+	}
+	token, err = a.MintTenantToken(ctx, "s%", &AkumaTenantTokenRequest{TenantSchema: &schema, TTLSeconds: &maximum})
+	if err != nil || token.Mode != p.Mode || token.PolicyRevision != p.PolicyRevision {
+		t.Fatalf("schema token: %+v %v", token, err)
+	}
+	out, err = a.ListUnansweredQuestions(ctx, "s%", nil)
+	if err != nil || out.Questions == nil || len(out.Questions) != 0 {
+		t.Fatalf("default filters: %+v %v", out, err)
+	}
+	if err = a.DeleteTenantPolicy(ctx, "s%"); err != nil || len(requests) > 0 {
+		t.Fatalf("delete: %v", err)
+	}
+}
+
+func TestAkumaTenantInvalidRequests(t *testing.T) {
+	ctx := context.Background()
+	client := NewClient(&ClientConfig{BaseURL: "https://example.invalid"})
+	client.http.httpClient.Transport = sampleSourceTransport(func(w http.ResponseWriter, r *http.Request) { t.Fatalf("unexpected request: %s", r.URL) })
+	a := client.Akuma
+	check := func(err error) {
+		t.Helper()
+		var apiErr *KaizenError
+		if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_REQUEST" {
+			t.Errorf("expected INVALID_REQUEST, got %v", err)
+		}
+	}
+	for _, id := range []string{"", ".", "..", " x", "x y", "s/1", "s?", "s#", "s\t"} {
+		_, err := a.GetTenantPolicy(ctx, id)
+		check(err)
+		check(a.DeleteTenantPolicy(ctx, id))
+	}
+	x, blank, text := "x", "  ", "text"
+	names := make([]string, 101)
+	for i := range names {
+		names[i] = fmt.Sprintf("public.t%d", i)
+	}
+	for _, req := range []*AkumaTenantPolicyInput{
+		nil, {}, {Mode: "column_scope", TenantValueType: &text}, {Mode: "column_scope", TenantColumn: &blank, TenantValueType: &text},
+		{Mode: "column_scope", TenantColumn: &x, TenantValueType: &x},
+		{Mode: "column_scope", TenantColumn: &x, TenantValueType: &text, TenantSchemaPrefix: &x},
+		{Mode: "column_scope", TenantColumn: &x, TenantValueType: &text, SharedReferenceSchemas: []string{x}},
+		{Mode: "column_scope", TenantColumn: &x, TenantValueType: &text, AllowedTables: names},
+		{Mode: "column_scope", TenantColumn: &x, TenantValueType: &text, AllowedTables: []string{"public.t", "public.t"}},
+		{Mode: "column_scope", TenantColumn: &x, TenantValueType: &text, SharedReferenceTables: []string{"public.t", "public.t"}},
+		{Mode: "schema_per_tenant", SharedReferenceSchemas: []string{"ref", "ref"}},
+		{Mode: "schema_per_tenant", TenantColumn: &x}, {Mode: "schema_per_tenant", TenantValueType: &text},
+		{Mode: "schema_per_tenant", RLSSessionSetting: &x}, {Mode: "schema_per_tenant", AllowedTables: []string{x}},
+		{Mode: "schema_per_tenant", SharedReferenceTables: []string{x}}, {Mode: "schema_per_tenant", SharedReferenceSchemas: []string{blank}},
+	} {
+		_, err := a.UpsertTenantPolicy(ctx, "s", req)
+		check(err)
+	}
+	zero, low, high, over := 0, 59, 86401, 101
+	for _, req := range []*AkumaTenantTokenRequest{
+		nil, {}, {TenantValue: &x, TenantSchema: &x}, {TenantValue: &blank}, {TenantSchema: &blank},
+		{TenantValue: &x, TTLSeconds: &zero}, {TenantSchema: &x, TTLSeconds: &low}, {TenantValue: &x, TTLSeconds: &high},
+	} {
+		_, err := a.MintTenantToken(ctx, "s", req)
+		check(err)
+	}
+	for _, req := range []AkumaListUnansweredQuestionsRequest{{Window: &x}, {Scope: &x}, {Limit: &zero}, {Limit: &over}} {
+		_, err := a.ListUnansweredQuestions(ctx, "s", &req)
+		check(err)
+	}
+}
+
+func TestAkumaTenantInvalidResponses(t *testing.T) {
+	ctx := context.Background()
+	x := "x"
+	for _, tc := range []struct{ body, field, replacement string }{
+		{tenantPolicyJSON, `"policyRevision":2`, `"policyRevision":0`},
+		{tenantPolicyJSON, `"updatedAt"`, `"unknown"`},
+		{tenantPolicyJSON, `"tenantValueType":"text"`, `"tenantValueType":null`},
+		{schemaPolicyJSON, `"tenantColumn":null,`, ""},
+		{schemaPolicyJSON, `"tenantValueType":null,`, ""},
+		{schemaPolicyJSON, `"rlsSessionSetting":null,`, ""},
+		{tenantPolicyJSON, `"tenantSchemaPrefix":null,`, ""},
+		{tenantPolicyJSON, `"sharedReferenceSchemas":[]`, `"sharedReferenceSchemas":null`},
+		{tenantTokenJSON, `"token"`, `"unknown"`}, {tenantTokenJSON, `"column_scope"`, `"unknown"`},
+		{tenantTokenJSON, `"policyRevision":2`, `"policyRevision":true`},
+		{tenantTokenJSON, `"kzt_v1.example"`, `"other.example"`},
+		{unansweredJSON, `"totalUnanswered"`, `"unknown"`}, {unansweredJSON, `"questions"`, `"unknown"`},
+		{unansweredJSON, `"scoped":false`, `"scoped":null`}, {unansweredJSON, `"distinctTenantCount":0`, `"distinctTenantCount":-1`},
+		{unansweredJSON, `"samplePrompt"`, `"unknown"`}, {unansweredJSON, `"samplePrompt":null`, `"samplePrompt":42`},
+		{unansweredJSON, `"samplePrompt":null`, `"samplePrompt":"Sales?"`},
+	} {
+		a := akumaConfirmedDecodeBodyClient(t, 200, strings.Replace(tc.body, tc.field, tc.replacement, 1)).Akuma
+		var err error
+		switch tc.body {
+		case tenantPolicyJSON, schemaPolicyJSON:
+			_, err = a.GetTenantPolicy(ctx, "s")
+		case tenantTokenJSON:
+			_, err = a.MintTenantToken(ctx, "s", &AkumaTenantTokenRequest{TenantSchema: &x})
+		case unansweredJSON:
+			_, err = a.ListUnansweredQuestions(ctx, "s", nil)
+		}
+		var apiErr *KaizenError
+		if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+			t.Errorf("mutation %s: %v", tc.field, err)
+		}
+	}
+}
+
+func TestAkumaUnansweredWithheldUnscopedSample(t *testing.T) {
+	body := strings.Replace(unansweredJSON, `"Sales?"`, "null", 1)
+	a := akumaConfirmedDecodeBodyClient(t, http.StatusOK, body).Akuma
+	out, err := a.ListUnansweredQuestions(context.Background(), "s", nil)
+	if err != nil || len(out.Questions) != 2 || out.Questions[1].SamplePrompt != nil {
+		t.Fatalf("withheld sample: %+v %v", out, err)
+	}
+}
+
+func TestAkumaDeleteTenantPolicyInvalidResponses(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusOK, `{"error":"not deleted"}`},
+		{http.StatusOK, ""},
+		{http.StatusNoContent, " "},
+	} {
+		a := akumaConfirmedDecodeBodyClient(t, tc.status, tc.body).Akuma
+		err := a.DeleteTenantPolicy(context.Background(), "s")
+		var apiErr *KaizenError
+		if !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+			t.Errorf("delete with %d %q: %v", tc.status, tc.body, err)
+		}
+	}
+}
+
+func TestAkumaInteractiveTenantScope(t *testing.T) {
+	const completed = `{"status":"completed","result":{"sql":"select 1"},"tenantScope":`
+	r, err := parseAkumaInteractiveResponse([]byte(completed + tenantReceiptJSON + "}"))
+	if err != nil || r.TenantScope == nil || !r.TenantScope.Verified || r.TenantScope.ScopedTables != 1 {
+		t.Fatalf("receipt: %+v %v", r, err)
+	}
+	r, err = parseAkumaInteractiveResponse([]byte(`{"status":"abstained","code":"tenant_scope_unproven"}`))
+	if err != nil || r.Code != "tenant_scope_unproven" || r.TenantScope != nil {
+		t.Fatalf("refusal: %+v %v", r, err)
+	}
+	r, err = parseAkumaInteractiveResponse([]byte(`{"status":"unmatched","code":"no_match"}`))
+	if err != nil || r.Code != "no_match" {
+		t.Fatalf("unmatched: %+v %v", r, err)
+	}
+	rlsMode := strings.Replace(tenantReceiptJSON, "column_ast", "column_ast_and_rls", 1)
+	armed := strings.Replace(rlsMode, "false", "true", 1)
+	if _, err := parseAkumaInteractiveResponse([]byte(completed + armed + "}")); err != nil {
+		t.Fatalf("verified RLS receipt: %v", err)
+	}
+	invalid := []string{
+		`{"status":"completed","result":{},"code":"tenant_scope_unproven"}`,
+		completed + tenantReceiptJSON + `,"code":"tenant_scope_unproven"}`,
+		completed + tenantReceiptJSON + `,"code":"other"}`,
+		completed + rlsMode + "}",
+		completed + strings.Replace(armed, "sql_parser_pg+db_txn", "sql_parser_pg", 1) + "}",
+		completed + strings.Replace(armed, "column_ast_and_rls", "column_ast", 1) + "}",
+		completed + strings.Replace(armed, "column_ast_and_rls", "schema_per_tenant", 1) + "}",
+		`{"status":"abstained","tenantScope":` + tenantReceiptJSON + "}",
+		`{"status":"needs_clarification","clarification":{"clarificationToken":"t","question":"q","options":[{"id":"1","label":"a"},{"id":"2","label":"b"}],"expiresAt":"later"},"tenantScope":` + tenantReceiptJSON + "}",
+		`{"status":"abstained","code":4}`, `{"status":"abstained","code":null}`, completed + "null}",
+	}
+	for old, bad := range map[string]string{
+		`"column_ast"`: `"other"`, `true`: `false`, `"rlsArmed":false`: `"rlsArmed":0`,
+		`"scopedTables":1`: `"scopedTables":-1`, `"sharedReferenceTables":0`: `"sharedReferenceTables":1.5`,
+		`"checker"`: `"other"`, `"sql_parser_pg+db_txn"`: `"other"`,
+	} {
+		invalid = append(invalid, completed+strings.Replace(tenantReceiptJSON, old, bad, 1)+"}")
+	}
+	for _, body := range invalid {
+		var apiErr *KaizenError
+		if _, err := parseAkumaInteractiveResponse([]byte(body)); !errors.As(err, &apiErr) || apiErr.Code != "INVALID_RESPONSE" {
+			t.Errorf("accepted %s: %v", body, err)
+		}
+	}
+}
+
+func TestAkumaSourceCurationSavedQueriesAndAlerts(t *testing.T) {
+	client := NewClient(&ClientConfig{BaseURL: "https://example.invalid", APIKey: "test"})
+	ctx := context.Background()
+	var calls []string
+	client.http.httpClient.Transport = sampleSourceTransport(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.TrimPrefix(r.URL.EscapedPath(), "/v1/akuma/sources/src/")
+		calls = append(calls, r.Method+" "+path)
+		if r.Method == "DELETE" {
+			w.WriteHeader(204)
+			return
+		}
+		var body map[string]any
+		if r.Body != nil {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+		}
+		switch r.Method + " " + path {
+		case "GET curation":
+			fmt.Fprint(w, `{"sourceId":"src","rules":[{"id":"c"}]}`)
+		case "PUT curation":
+			if body["excludedFromQueries"] != true {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"id":"c","entityKind":"column","entityName":"orders.status","excludedFromQueries":true}`)
+		case "GET saved-queries":
+			fmt.Fprint(w, `{"sourceId":"src","queries":[{"id":"q"}]}`)
+		case "POST saved-queries":
+			if body["sql"] != "SELECT 1" {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"id":"q"}`)
+		case "PATCH saved-queries/q":
+			if body["favorite"] != false {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"id":"q","favorite":false}`)
+		case "POST saved-queries/q/unverify":
+			fmt.Fprint(w, `{"id":"q","verificationStatus":"unverified"}`)
+		case "POST saved-queries/q/verify":
+			if body["expectedSqlDigest"] != "digest" {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"id":"q","verificationStatus":"verified"}`)
+		case "POST saved-queries/q/run":
+			if body["requireVerified"] != true {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"id":"q","rows":[{"total":8}],"truncated":false}`)
+		case "GET alerts":
+			fmt.Fprint(w, `{"sourceId":"src","alerts":[{"id":"a"}]}`)
+		case "PATCH alerts/a":
+			if body["status"] != "paused" {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"id":"a","status":"paused"}`)
+		case "POST alerts":
+			if body["cooldownMinutes"] != float64(0) || body["thresholdValue"] != float64(0) || body["savedQueryId"] != "q" {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"id":"a","status":"active","lastValue":null}`)
+		case "POST alerts/a/evaluate":
+			if body["dryRun"] != true {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"id":"e","status":"dry_run","matched":true}`)
+		case "GET alerts/a/events":
+			fmt.Fprint(w, `{"events":[{"deliveryStatus":"delivered","attempts":2}]}`)
+		default:
+			t.Errorf("unexpected route %s", path)
+		}
+	})
+	yes, zero, threshold := true, 0, 0.0
+	c := client.Akuma
+	cur, err := c.UpsertCurationRule(ctx, "src", &AkumaCurationInput{EntityKind: "column", EntityName: "orders.status", ExcludedFromQueries: &yes})
+	if err != nil || !cur.ExcludedFromQueries {
+		t.Fatalf("curation: %+v %v", cur, err)
+	}
+	if got, err := c.ListCuration(ctx, "src"); err != nil || len(got.Rules) != 1 || got.Rules[0].ID != "c" {
+		t.Fatalf("list curation: %+v %v", got, err)
+	}
+	if got, err := c.CreateSavedQuery(ctx, "src", &AkumaCreateSavedQueryRequest{Name: "One", SQL: "SELECT 1"}); err != nil || got.ID != "q" {
+		t.Fatalf("create: %+v %v", got, err)
+	}
+	if got, err := c.ListSavedQueries(ctx, "src"); err != nil || len(got.Queries) != 1 || got.Queries[0].ID != "q" {
+		t.Fatalf("list queries: %+v %v", got, err)
+	}
+	if got, err := c.UpdateSavedQuery(ctx, "src", "q", &AkumaUpdateSavedQueryRequest{Favorite: new(bool)}); err != nil || got.Favorite {
+		t.Fatalf("edit: %+v %v", got, err)
+	}
+	q, err := c.VerifySavedQuery(ctx, "src", "q", &AkumaVerifySavedQueryRequest{ExpectedSQLDigest: "digest"})
+	if err != nil || q.VerificationStatus != "verified" {
+		t.Fatalf("verify: %+v %v", q, err)
+	}
+	run, err := c.RunSavedQuery(ctx, "src", "q", &AkumaRunSavedQueryRequest{RequireVerified: &yes})
+	if err != nil || run.ID != "q" || run.Rows[0]["total"] != float64(8) {
+		t.Fatalf("run: %+v %v", run, err)
+	}
+	rule, err := c.CreateAlert(ctx, "src", &AkumaCreateAlertRequest{Name: "Totals", SavedQueryID: "q", TargetType: "verified_query", EndpointID: "web", Schedule: "daily", ConditionType: "threshold_gt", ThresholdValue: &threshold, CooldownMinutes: &zero})
+	if err != nil || rule.Status != "active" || rule.LastValue != nil {
+		t.Fatalf("rule: %+v %v", rule, err)
+	}
+	if got, err := c.ListAlerts(ctx, "src"); err != nil || len(got.Alerts) != 1 || got.Alerts[0].ID != "a" {
+		t.Fatalf("list alerts: %+v %v", got, err)
+	}
+	event, err := c.EvaluateAlert(ctx, "src", "a", &AkumaEvaluateAlertRequest{DryRun: &yes})
+	if err != nil || !event.Matched {
+		t.Fatalf("dry run: %+v %v", event, err)
+	}
+	events, err := c.ListAlertEvents(ctx, "src", "a")
+	if err != nil || *events.Events[0].DeliveryStatus != "delivered" {
+		t.Fatalf("events: %+v %v", events, err)
+	}
+	if got, err := c.UpdateAlert(ctx, "src", "a", &AkumaUpdateAlertRequest{Status: "paused"}); err != nil || got.Status != "paused" {
+		t.Fatalf("pause: %+v %v", got, err)
+	}
+	if got, err := c.UnverifySavedQuery(ctx, "src", "q"); err != nil || got.VerificationStatus != "unverified" {
+		t.Fatalf("unverify: %+v %v", got, err)
+	}
+	if err := c.DeleteAlert(ctx, "src", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteSavedQuery(ctx, "src", "q"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DeleteCurationRule(ctx, "src", "c"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"PUT curation", "GET curation", "POST saved-queries", "GET saved-queries", "PATCH saved-queries/q",
+		"POST saved-queries/q/verify", "POST saved-queries/q/run", "POST alerts", "GET alerts",
+		"POST alerts/a/evaluate", "GET alerts/a/events", "PATCH alerts/a", "POST saved-queries/q/unverify",
+		"DELETE alerts/a", "DELETE saved-queries/q", "DELETE curation/c",
+	}
+	if !reflect.DeepEqual(calls, want) {
+		t.Fatal(calls)
+	}
 }

@@ -1,4 +1,4 @@
 package kaizen
 
 // Version is the SDK version.
-const Version = "1.0.0"
+const Version = "0.25.0"
