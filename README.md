@@ -4,14 +4,14 @@ Official Go SDK for [Kaizen AI Systems](https://www.kaizenaisystems.com).
 
 ## Installation
 
-The Go SDK is distributed as source from the public
-[`kaizen-ai-systems/sdk-go`](https://github.com/kaizen-ai-systems/sdk-go)
-repository; Go modules fetch it directly, so no separate package registry is
-involved:
-
 ```bash
 go get github.com/kaizen-ai-systems/sdk-go@latest
 ```
+
+The Go SDK is distributed as source under the MIT license from the public
+[`kaizen-ai-systems/sdk-go`](https://github.com/kaizen-ai-systems/sdk-go)
+repository. Go modules fetch the tagged release directly, so no separate
+package registry is involved.
 
 To build against a local checkout instead (for example, to use methods that
 have not reached a tagged public release yet), point your module at it:
@@ -19,6 +19,15 @@ have not reached a tagged public release yet), point your module at it:
 ```bash
 go mod edit -replace github.com/kaizen-ai-systems/sdk-go=/path/to/sdk-go
 ```
+
+## Examples
+
+[Setup and run instructions](examples/README.md) cover API keys, expected output and optional writes.
+For database examples, use an internet-reachable, read-only PostgreSQL or MySQL connection such as Neon, Supabase or RDS. Hosted Kaizen rejects `localhost` and `127.0.0.1`.
+
+- [Seeded customers](examples/seeded-customers/main.go) checks two CSV exports for an exact match.
+- [Verified report](examples/verified-report-alert/main.go) saves and runs SQL, with an optional alert dry run.
+- [SQL quickstart](examples/quickstart/main.go) generates SQL without executing it.
 
 ## Quick Start
 
@@ -242,7 +251,18 @@ answer, err := client.Akuma.QueryInteractive(ctx, &kaizen.AkumaInteractiveQueryR
 if err != nil {
     panic(err)
 }
-fmt.Println(answer.Status, answer.ConfirmedSemantics, answer.DriftedSemantics)
+switch answer.Status {
+case "completed":
+    fmt.Println(answer.Result.Rows, answer.ConfirmedSemantics)
+case "abstained":
+    fmt.Println("No answer", answer.DriftedSemantics)
+case "needs_clarification":
+    fmt.Println(answer.Clarification.Question)
+case "rejected":
+    fmt.Println("Question rejected.")
+default:
+    fmt.Println("Unknown status. No answer shown.")
+}
 
 // List the source's active and drifted confirmed meanings.
 listing, err := client.Akuma.ListConfirmedDecodes(ctx, sourceID)
