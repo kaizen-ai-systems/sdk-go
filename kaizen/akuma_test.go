@@ -2138,7 +2138,17 @@ func TestAkumaInteractiveTenantScope(t *testing.T) {
 	if _, err := parseAkumaInteractiveResponse([]byte(completed + armed + "}")); err != nil {
 		t.Fatalf("verified RLS receipt: %v", err)
 	}
+	mysql := strings.Replace(tenantReceiptJSON, "sql_parser_pg+db_txn", "sql_parser_mysql", 1)
+	for _, receipt := range []string{mysql, strings.Replace(mysql, "column_ast", "schema_per_tenant", 1)} {
+		if _, err := parseAkumaInteractiveResponse([]byte(completed + receipt + "}")); err != nil {
+			t.Fatalf("verified MySQL receipt: %v", err)
+		}
+	}
 	invalid := []string{
+		completed + strings.Replace(mysql, "false", "true", 1) + "}",
+		completed + strings.Replace(armed, "sql_parser_pg+db_txn", "sql_parser_mysql", 1) + "}",
+		completed + strings.Replace(rlsMode, "sql_parser_pg+db_txn", "sql_parser_mysql", 1) + "}",
+		completed + strings.Replace(mysql, "sql_parser_mysql", "sql_parser_mysql+db_txn", 1) + "}",
 		`{"status":"completed","result":{},"code":"tenant_scope_unproven"}`,
 		completed + tenantReceiptJSON + `,"code":"tenant_scope_unproven"}`,
 		completed + tenantReceiptJSON + `,"code":"other"}`,

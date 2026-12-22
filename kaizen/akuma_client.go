@@ -947,13 +947,17 @@ func akumaDecodeTenantScope(raw json.RawMessage) (*AkumaTenantScopeReceipt, bool
 	if !ok || !akumaDecodeExact(fields, map[string]interface{}{
 		"mode": &r.Mode, "verified": &r.Verified, "scopedTables": &r.ScopedTables,
 		"sharedReferenceTables": &r.SharedReferenceTables, "rlsArmed": &r.RLSArmed, "checker": &r.Checker,
-	}) || !r.Verified || r.ScopedTables < 0 || r.SharedReferenceTables < 0 ||
-		(r.Mode != "column_ast" && r.Mode != "column_ast_and_rls" && r.Mode != "schema_per_tenant") ||
-		r.RLSArmed != (r.Mode == "column_ast_and_rls") || (r.RLSArmed && r.Checker != "sql_parser_pg+db_txn") ||
-		(r.Checker != "sql_parser_pg" && r.Checker != "sql_parser_pg+db_txn") {
+	}) || !r.valid() {
 		return nil, false
 	}
 	return &r, true
+}
+
+func (r *AkumaTenantScopeReceipt) valid() bool {
+	return r != nil && r.Verified && r.ScopedTables >= 0 && r.SharedReferenceTables >= 0 &&
+		(r.Mode == "column_ast" || r.Mode == "column_ast_and_rls" || r.Mode == "schema_per_tenant") &&
+		r.RLSArmed == (r.Mode == "column_ast_and_rls") && (!r.RLSArmed || r.Checker == "sql_parser_pg+db_txn") &&
+		(r.Checker == "sql_parser_pg" || r.Checker == "sql_parser_pg+db_txn" || r.Checker == "sql_parser_mysql")
 }
 
 // akumaConfirmedDecodesPath is a source's confirmed-decode route, with the

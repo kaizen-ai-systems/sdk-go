@@ -104,8 +104,9 @@ type AkumaClarification struct {
 	ExpiresAt          string                     `json:"expiresAt"`
 }
 
-// AkumaTenantPolicyInput configures a connected PostgreSQL source.
-// Omit fields for the other mode. Table names are schema-qualified.
+// AkumaTenantPolicyInput configures a PostgreSQL source (connected or manual)
+// or a manual MySQL source, which requires a nil RLSSessionSetting. Omit fields
+// for the other mode. Table names are schema-qualified (database.table on MySQL).
 type AkumaTenantPolicyInput struct {
 	Mode                   string   `json:"mode"`
 	TenantColumn           *string  `json:"tenantColumn,omitempty"`
