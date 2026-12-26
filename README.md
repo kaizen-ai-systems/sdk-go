@@ -146,6 +146,8 @@ if _, err := client.Akuma.DeleteSource(ctx, createdSourceID); err != nil {
 provenance and Kai confirmed meanings, and branch on `Status`: `completed`,
 `needs_clarification` (answer with `ConsumeClarification`), `rejected`, or
 `abstained`. Treat any other status as not completed.
+A tenant token answers a clarification in another way, described below under
+"Clarifications".
 
 ### Tenant scoping and unanswered questions
 
@@ -177,9 +179,154 @@ fmt.Println(issued.ExpiresAt, report.TotalUnanswered)
 
 Use `GetTenantPolicy` to read the policy and `DeleteTenantPolicy` to remove it.
 Pass `issued.Token` (a `kzt_v1.` token) as `KAIZEN_API_KEY` to the tenant's MCP
-process. It exposes only `akuma.query_interactive`. Completed queries can
-include a `tenantScope` receipt. Present no answer for `abstained`. The owner
-report withholds sample prompts for groups containing tenant events.
+process. It exposes `akuma.query_interactive` and `akuma.verify_tenant_sql`.
+Completed queries can include a `tenantScope` receipt. Present no answer for
+`abstained`. The owner report withholds sample prompts for groups containing
+tenant events.
+
+### Tables with another tenant column
+
+Set `TableScopes` when some tables name the tenant differently from the policy's
+`TenantColumn`. Every table it names must also be in `AllowedTables`. The server must
+have table scopes turned on, and the source needs schema evidence for each allowed
+table: sync a connected PostgreSQL source again, or upload a schema with
+`KeyEvidence: 1` and `Facts` on its tables and columns.
+
+```go
+scopes := map[string]kaizen.AkumaTableScope{"public.ledger": {TenantColumn: "owner_id"}}
+policy := &kaizen.AkumaTenantPolicyInput{
+    Mode: "column_scope", TenantColumn: &column, TenantValueType: &kind,
+    AllowedTables: []string{"public.orders", "public.ledger"}, TableScopes: &scopes,
+}
+if _, err := client.Akuma.ValidateTenantPolicy(ctx, sourceID, policy); err != nil { panic(err) }
+if _, err := client.Akuma.UpsertTenantPolicy(ctx, sourceID, policy); err != nil { panic(err) }
+```
+
+- `ValidateTenantPolicy` makes every check of `UpsertTenantPolicy`
+  and stores nothing, so tokens stay valid. Validation errors in a policy with
+  `TableScopes` return HTTP 400 with `code: tenant_policy_invalid` and a `problems`
+  list, which the error keeps in `Data`. Other rejected requests, such as an
+  invalid policy without `TableScopes`, unavailable table scopes or a policy that
+  omits stored `TableScopes`, can return a different error or HTTP 409.
+- A nil `TableScopes` leaves the member out. When the stored policy has scopes, the
+  API then returns HTTP 409 with `code: tenant_policy_table_scopes_required` and
+  changes nothing. Send back the input that `GetTenantPolicy` returned to keep them,
+  or point to an empty map to remove them.
+- `Warnings` on a policy names the tables that the present schema no longer
+  supports. Queries on them are refused, and the other tables keep working.
+- `Via` takes the tenant from a parent table:
+  `{Via: &kaizen.AkumaViaScope{Column: "order_id", Parent: "public.orders", ParentKey: "id"}}`.
+  A server that does not accept `via` refuses the policy with the problem
+  `table_scope_via_unavailable`. One that accepts no table scopes refuses every
+  table scope with the problem `table_scopes_unavailable`.
+  While a policy has a `Via`, a query whose totals the source's keys do not prove
+  returns the status `abstained` with the code `AkumaCodeJoinFanoutUnproven`.
+
+### Safe updates, earlier versions and drafts
+
+Pass the revision that you read, and a change that somebody else made in the meantime is
+not overwritten. The API then returns HTTP 409 with `code: tenant_policy_conflict`:
+
+```go
+current, err := client.Akuma.GetTenantPolicy(ctx, sourceID)
+if err != nil { panic(err) }
+policy := current.AkumaTenantPolicyInput
+policy.AllowedTables = append(policy.AllowedTables, "public.invoices")
+_, err = client.Akuma.UpsertTenantPolicyWithOptions(ctx, sourceID, &policy,
+    &kaizen.TenantPolicyUpsertOptions{ExpectedRevision: &current.PolicyRevision})
+```
+
+Point `ExpectedRevision` to 0 for a source that has no policy yet. A server without this
+check returns HTTP 400. Do not send the policy again without the revision.
+
+The next methods need a server with policy history turned on, and return HTTP 404 without it.
+
+```go
+page, err := client.Akuma.ListTenantPolicyVersions(ctx, sourceID, nil)
+if err != nil { panic(err) }
+live, earlier := page.Versions[0].PolicyRevision, page.Versions[1].PolicyRevision
+diff, err := client.Akuma.DiffTenantPolicyVersions(ctx, sourceID, "live", fmt.Sprint(earlier))
+if err != nil { panic(err) }
+fmt.Println(diff.Changes)
+
+// 0 means that the source has no reporting contract.
+restored, err := client.Akuma.RestoreTenantPolicyVersion(ctx, sourceID, earlier,
+    &kaizen.AkumaRestoreTenantPolicyRequest{ExpectedPolicyRevision: live})
+if err != nil { panic(err) }
+fmt.Println(restored.PolicyRevision, restored.Warnings)
+```
+
+- `SetTenantPolicyDraft` stores a proposed policy without changing the live one. Read its
+  `Problems`, and make it live with `ActivateTenantPolicyDraft`.
+- A restore and an activation save a policy with a new revision, so mint new tenant tokens.
+
+### Try a tenant policy on your own checks
+
+`ReplayPolicy` runs a list of SQL statements against a policy and says which ones would
+verify. No SQL runs on any database, and nothing is stored. The server must have policy
+replay turned on, and the client needs the source owner's key.
+
+```go
+tenant := kaizen.AkumaPolicyTestTenant{TenantValue: "org_test"}
+report, err := client.Akuma.ReplayPolicy(ctx, sourceID, &kaizen.AkumaPolicyReplayRequest{
+    Target:   kaizen.AkumaPolicyReplayRequestTarget{Kind: "candidate", Policy: policy},
+    Baseline: "live",
+    Cases: kaizen.AkumaPolicyReplayCases{Kind: "inline", Items: []kaizen.AkumaPolicyTestCaseInput{
+        {
+            ID: "own-orders", Tenant: tenant,
+            SQL:    "SELECT o.id FROM public.orders o WHERE o.org_id = 'org_test' LIMIT 5",
+            Expect: kaizen.AkumaPolicyTestExpectation{Outcome: "verified"},
+        },
+        {
+            ID: "no-tenant-filter", Tenant: tenant,
+            SQL:    "SELECT o.id FROM public.orders o LIMIT 5",
+            Expect: kaizen.AkumaPolicyTestExpectation{Outcome: "not_verified"},
+        },
+    }},
+})
+if err != nil { panic(err) }
+if report.Summary.State != "passed" {
+    log.Fatalf("%d of %d checks failed", report.Summary.Failed, report.Summary.Total)
+}
+```
+
+- A returned report does not mean that the checks passed. Only the state `passed` does.
+- The target kind `live` checks the stored policy. `Baseline: "live"` compares every check
+  with the stored policy. A candidate keeps the source's reporting contract unless you set
+  `ReportingContract` or `WithoutReportingContract`.
+- The SQL is sent to Kaizen as it is, so use a test tenant and test values.
+- By default the report repeats none of your SQL, names or ids, and `Ordinal` is the
+  position of a check. `Detail: "full"` returns them too.
+- `EvaluatePolicyReplay` takes the dialect, the tables and the policy in the request
+  instead of a source. `GetPolicyReplayEngine` says which engine runs the checks.
+- The target kinds `draft` (with `DraftID`), `revision` and `restore_preview` (both with
+  `PolicyRevision`) check a stored policy, when the server has policy history turned on.
+- A report is not a receipt, and no runner accepts it. A check that passed does not
+  authorize its SQL to run. That takes a proof from `VerifyTenantSQL`, and the hosted API
+  does not support SQL verification yet.
+
+A server with saved checks turned on can keep up to 200 of them with a source. The kind
+`saved` then runs those that are enabled.
+
+```go
+_, err = client.Akuma.SavePolicyTestCase(ctx, sourceID, &kaizen.AkumaSavedPolicyTestCaseInput{
+    CaseKey: "no-tenant-filter", Origin: "manual", Tenant: tenant,
+    SQL:              "SELECT o.id FROM public.orders o LIMIT 5",
+    Expect:           kaizen.AkumaPolicyTestExpectation{Outcome: "not_verified"},
+    TestDataAttested: true,
+})
+if err != nil { panic(err) }
+report, err = client.Akuma.ReplayPolicy(ctx, sourceID, &kaizen.AkumaPolicyReplayRequest{
+    Target: kaizen.AkumaPolicyReplayRequestTarget{Kind: "live"},
+    Cases:  kaizen.AkumaPolicyReplayCases{Kind: "saved"},
+})
+```
+
+- Kaizen stores the SQL, the title, the tenant and the expectation as readable text. With
+  `TestDataAttested: true` you say that all of it is test data. Nothing is sent without it.
+- A `CaseKey` that is saved already is replaced. `ListPolicyTestCases`, `GetPolicyTestCase`,
+  `UpdatePolicyTestCase`, `DeletePolicyTestCase` and `DeleteAllPolicyTestCases` do the rest.
+- Without an enabled check the state is `empty`, not `passed`.
 
 ### Run Kai behind your VPC
 
@@ -213,6 +360,179 @@ a quoted string, and results with duplicate column names. If the receipt
 reports `RLSArmed`, the RLS setting is required. `bytea` values
 stay `[]byte`. Other values the driver returns as text bytes, such as
 `numeric`, become strings.
+
+**Row caps and truncation.** A reply returns at most `MaxRows` rows, up to 1,000 unless you export. Use
+`ExecuteVerifiedResult` to learn whether the rows are complete.
+
+```go
+reply, err := kai.QueryInteractive(ctx, &kaizen.AkumaInteractiveQueryRequest{
+    Dialect: "postgres", Prompt: prompt, Mode: "sql-only",
+    Execution: &kaizen.AkumaQueryExecution{RowProbe: true},
+})
+if err != nil { return nil, err }
+result, err := kai.ExecuteVerifiedResult(ctx, db, reply, kaizen.VerifiedRunOptions{TenantID: sessionTenantID})
+if err != nil { return nil, err }
+log.Printf("%d rows, cap %d, truncation %s", result.RowCount, result.RowCap, result.Truncation)
+```
+
+| Truncation | Meaning |
+| --- | --- |
+| `none` | Every row was returned. |
+| `exact` | More rows exist and were left out. Needs the row probe. |
+| `possible` | The cap was reached. More rows may exist. |
+| `limit_reached` | The query's own limit, below the cap, was reached. |
+| `unknown` | The reply does not state its row cap, because it comes from an older server. |
+
+The row probe is optional. It fetches one row past the cap, so the runner knows
+when rows were left out. SDK 0.26.0 and older refuse a reply that uses it, so
+upgrade every runner first. `ExecuteVerified` returns only rows, so it returns a
+`*ResultTruncatedError` (`RESULT_TRUNCATED`) when more rows are known to exist.
+
+**Scope summary.** A completed reply has a `ScopeSummary`: which tables the SQL reads, which
+of them are limited to the tenant, and the row limit. For simple queries it also lists
+the filters, grouping and sorting. Its `Detail` is `full`, `partial` or `minimal`, and
+it says when something was left out. The API derives it from the SQL, not from a model.
+Show it as plain text. Never treat it as markup or pass it to a model as instructions.
+
+**Not on the hosted API yet.** The six sections below, from "Verify SQL you already have"
+through "Tenant time zones (PostgreSQL)", describe capabilities unavailable at
+`api.kaizenaisystems.com`. Ordinary verified replies of up to 1,000 rows can still use the
+streaming runner. Check the [release notes](https://www.kaizenaisystems.com/releases) for
+availability.
+
+**Verify SQL you already have.** Mint the token with `AllowSQLVerify: true`, then call
+`VerifyTenantSQL` before every run. Kaizen proves the exact SQL again under the
+current policy and the schema it has stored. It uses no model and does not run the SQL.
+
+```go
+issued, err := client.Akuma.MintTenantToken(ctx, sourceID, &kaizen.AkumaTenantTokenRequest{
+    TenantValue: &sessionTenantID, AllowSQLVerify: true,
+})
+if err != nil { return nil, err }
+verifier := kaizen.NewClient(&kaizen.ClientConfig{APIKey: issued.Token}).Akuma
+proven, err := verifier.VerifyTenantSQL(ctx, &kaizen.AkumaVerifyTenantSQLRequest{
+    SQL: savedReport.SQL, Dialect: "postgres",
+})
+if err != nil { return nil, err }
+if proven.Status != "completed" { return nil, errors.New("this report cannot run") }
+return verifier.ExecuteVerifiedResult(ctx, db, proven, kaizen.VerifiedRunOptions{TenantID: sessionTenantID})
+```
+
+The SQL must have its own plain row limit, no surrounding space and no final
+semicolon. Do not run an `abstained` reply. Verification proves which rows a
+statement can read. It is not permission to run SQL that an end user typed. Keep
+a token with this capability on your server.
+
+**Export above 1,000 rows.** Mint the token with `ExportMaxRows`, set `MaxRows` and the
+row probe, and run the reply with `ExecuteVerifiedStream`. It gives the rows to your sink in batches.
+
+```go
+exportMax := 50000
+issued, err := client.Akuma.MintTenantToken(ctx, sourceID, &kaizen.AkumaTenantTokenRequest{
+    TenantValue: &sessionTenantID, ExportMaxRows: exportMax,
+})
+if err != nil { return err }
+exporter := kaizen.NewClient(&kaizen.ClientConfig{APIKey: issued.Token}).Akuma
+reply, err := exporter.QueryInteractive(ctx, &kaizen.AkumaInteractiveQueryRequest{
+    Dialect: "postgres", Prompt: prompt, Mode: "sql-only", MaxRows: exportMax,
+    Execution: &kaizen.AkumaQueryExecution{RowProbe: true},
+})
+if err != nil { return err }
+result, err := exporter.ExecuteVerifiedStream(ctx, db, reply, kaizen.VerifiedStreamOptions{TenantID: sessionTenantID},
+    func(ctx context.Context, rows []map[string]any) error { return writeRows(ctx, tempFile, rows) })
+if err != nil { return err }
+log.Printf("%d rows, truncation %s", result.RowCount, result.Truncation)
+```
+
+- **When the runner fails, throw away the rows that your sink got.** Publish the file only after
+  the runner has returned without an error.
+- Export is off by default on the API. Upgrade every service that runs replies before you mint
+  such a token, because older SDKs refuse the reply or read all of it into memory.
+- To export the rest of a preview without a new question, send its SQL and receipt to
+  `VerifyTenantSQL` with `Rebound: &kaizen.AkumaRebound{Receipt: ...}` and the new `MaxRows`. That token also needs
+  `AllowSQLVerify`.
+  A `LIMIT` that is part of the question, such as a "top 10", stays as it is (`row_bound_fixed`).
+- PostgreSQL needs pgx v5.5.5 or a later v5 through `database/sql`. `lib/pq` is refused, because it keeps reading
+  from a stalled network after its context has ended. MySQL and MariaDB need `go-sql-driver/mysql`. Pass a
+  `*sql.DB` or an idle `*sql.Conn`.
+- A batch has 1,000 rows, or `BatchRows` from 100 to 5,000. Memory follows the batch, so lower it for
+  large rows. The whole run, with the time in your sink, may take 30 seconds, or `Timeout` up to
+  five minutes.
+- Without an `ORDER BY`, a capped export has arbitrary rows. The export is one read-only
+  transaction, which stays open for as long as your sink takes.
+
+**Receipts.** Send `Receipts: kaizen.AkumaReceiptsSigned` with a query to get a signed `Receipt`, valid for 24
+hours. Kaizen does not store it, and only Kaizen can check it. The runner refuses a
+reply that does not match its own receipt.
+
+**Follow-ups.** To let a user refer to an earlier answer, keep its question and its
+reply with a receipt, and send them back. The server must have follow-ups enabled.
+
+```go
+question := "Show revenue last quarter"
+first, err := kai.QueryInteractive(ctx, &kaizen.AkumaInteractiveQueryRequest{
+    Dialect: "postgres", Prompt: question, Mode: "sql-only", Receipts: kaizen.AkumaReceiptsSigned,
+})
+if err != nil { return nil, err }
+followUp, err := kaizen.FollowUpFrom(first, question)
+if err != nil { return nil, err }
+second, err := kai.QueryInteractive(ctx, &kaizen.AkumaInteractiveQueryRequest{
+    Dialect: "postgres", Prompt: "Now by month", Mode: "sql-only", Receipts: kaizen.AkumaReceiptsSigned,
+    FollowUp: followUp,
+})
+```
+
+Kai checks the receipt, then writes and proves a complete new query. It never edits the
+earlier one, and result rows are never sent. After a policy change the request fails with
+HTTP 409 and `followup_receipt_stale`. Ask the whole question again. Each use of a receipt is
+a new billed question.
+
+**Clarifications.** A question can mean two or three things in your schema. Send
+`Clarifications: kaizen.AkumaClarificationsStateless` in `sql-only` mode to let Kai ask instead of guessing. The
+server must have clarifications enabled.
+
+```go
+req := &kaizen.AkumaInteractiveQueryRequest{
+    Dialect: "postgres", Prompt: "Show revenue last quarter", Mode: "sql-only",
+    Clarifications: kaizen.AkumaClarificationsStateless,
+}
+reply, err := kai.QueryInteractive(ctx, req)
+if err != nil { return nil, err }
+if reply.Status == kaizen.AkumaInteractiveQueryStatusNeedsClarification {
+    optionID := askUser(reply.Clarification) // your own UI
+    answer, err := kaizen.AnswerClarification(req, reply, optionID)
+    if err != nil { return nil, err }
+    if reply, err = kai.QueryInteractive(ctx, answer); err != nil { return nil, err }
+}
+```
+
+Each option has a `Ref` that names its table, column, value or measure, so you can show
+your own name for it. Labels can contain names from your schema. Show them as plain text.
+Kaizen keeps nothing between the two requests, so the answer repeats the whole original
+request. A clarified answer is two billed questions, and a choice expires after 30 minutes.
+
+**Tenant time zones (PostgreSQL).** A token minted with
+`Timezone` set to `America/Chicago` makes "today" mean that zone's day, while the
+server has the feature on. The query must declare that you will run the SQL in
+that zone, and so must `VerifyTenantSQL`. Every runner then sets it for its
+transaction, `ExecuteVerifiedStream` too.
+
+```go
+reply, err := kai.QueryInteractive(ctx, &kaizen.AkumaInteractiveQueryRequest{
+    Dialect: "postgres", Prompt: prompt, Mode: "sql-only",
+    Execution: &kaizen.AkumaQueryExecution{SessionTimezone: true},
+})
+if err != nil { return nil, err }
+return kai.ExecuteVerified(ctx, db, reply, kaizen.ExecuteVerifiedOptions{
+    TenantID: sessionTenantID, ExpectedTimezone: "America/Chicago",
+})
+```
+
+Such a reply needs `lib/pq` or `pgx` v5 (`stdlib`), and a `*sql.DB`, a
+`*sql.Conn` or a type with both `BeginTx` and `Conn`. Anything else is refused.
+`TIMEZONE_MISMATCH` means that the reply is not for `ExpectedTimezone`, and
+`TIMEZONE_UNSUPPORTED` that your database does not know the zone. In both cases
+the SQL was not sent.
 
 **MySQL and MariaDB.** Send `Dialect: "mysql"` for both. Pass a `*sql.DB` or an
 idle `*sql.Conn`, opened with a driver such as `github.com/go-sql-driver/mysql`.

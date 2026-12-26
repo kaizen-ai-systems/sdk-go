@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -25,6 +26,11 @@ func (c *AkumaClient) Query(ctx context.Context, req *AkumaQueryRequest) (*Akuma
 	if req != nil {
 		copy := *req
 		copy.MetricAction = ""
+		copy.Execution = nil
+		copy.Receipts = ""
+		copy.Clarifications = ""
+		copy.ClarificationReply = nil
+		copy.FollowUp = nil
 		body = &copy
 	}
 	data, err := c.http.post(ctx, "/v1/akuma/query", body)
@@ -40,13 +46,76 @@ func (c *AkumaClient) Query(ctx context.Context, req *AkumaQueryRequest) (*Akuma
 }
 
 // QueryInteractive runs a fresh query through the interactive Akuma protocol.
-// To consume a needs_clarification response, use ConsumeClarification.
+// Answer a needs_clarification response with ConsumeClarification or, when its
+// Kind is AkumaClarificationKindTenantStateless, by sending the request that
+// AnswerClarification builds.
 func (c *AkumaClient) QueryInteractive(ctx context.Context, req *AkumaInteractiveQueryRequest) (*AkumaInteractiveQueryResponse, error) {
 	data, err := c.http.post(ctx, "/v1/akuma/queries/interactive", req)
 	if err != nil {
 		return nil, err
 	}
 	return parseAkumaInteractiveResponse(data)
+}
+
+// VerifyTenantSQL proves SQL that you already have for the tenant of the client's
+// token, which must have been minted with AllowSQLVerify. A proven statement
+// comes back completed, as a query reply does. ExecuteVerifiedResult runs it, and
+// ExecuteVerifiedStream does when RowBound.Cap is above 1,000. A
+// refused one comes back abstained with a Code. A completed reply that is not for
+// this request is an INVALID_RESPONSE. Verification is not permission to run SQL
+// that an end user wrote.
+func (c *AkumaClient) VerifyTenantSQL(ctx context.Context, req *AkumaVerifyTenantSQLRequest) (*AkumaInteractiveQueryResponse, error) {
+	if req == nil || akumaAnyBlank(req.SQL, string(req.Dialect)) || req.MaxRows < 0 || req.Rebound != nil && !strings.HasPrefix(req.Rebound.Receipt, receiptPrefix) {
+		return nil, &KaizenError{Message: "invalid tenant SQL verification request", Code: "INVALID_REQUEST"}
+	}
+	data, err := c.http.post(ctx, "/v1/akuma/queries/verify", req)
+	if err != nil {
+		return nil, err
+	}
+	reply, err := parseAkumaInteractiveResponse(data)
+	if err != nil {
+		return nil, err
+	}
+	if reply.Status == AkumaInteractiveQueryStatusCompleted && !req.provenBy(reply) {
+		return nil, &KaizenError{Message: "completed verification does not match the request", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	return reply, nil
+}
+
+// limitCount is all that may follow the LIMIT that a re-bound replaces.
+var limitCount = regexp.MustCompile(`\A[1-9][0-9]*\z`)
+
+// provenBy reports whether a completed reply proves the SQL of this request on
+// its terms. The parser has checked each member and that they match each other.
+func (req *AkumaVerifyTenantSQLRequest) provenBy(reply *AkumaInteractiveQueryResponse) bool {
+	bound := reply.RowBound
+	if reply.Result == nil || reply.TenantScope == nil || bound == nil || reply.ScopeSummary == nil {
+		return false
+	}
+	checker := tenantScopeCheckers[reply.TenantScope.Checker]
+	// A verification runs nothing, so no transaction can be behind its proof. A
+	// time zone needs the caller's word that the SQL will run in it.
+	if checker.dbTxn || checker.sessionTZ && (req.Execution == nil || !req.Execution.SessionTimezone) {
+		return false
+	}
+	dialect := "postgres"
+	if checker.mysql {
+		dialect = "mysql"
+	}
+	probe := req.Execution != nil && req.Execution.RowProbe
+	rowCap := req.MaxRows
+	if rowCap == 0 || rowCap > akumaDefaultRowCap && !probe {
+		rowCap = akumaDefaultRowCap
+	}
+	source, proven := "saved", reply.Result.SQL == req.SQL
+	if req.Rebound != nil {
+		// Only the number after the last LIMIT may change, to the reply's own.
+		at := strings.LastIndex(req.SQL, " LIMIT ")
+		source, proven = "injected", at >= 0 && limitCount.MatchString(req.SQL[at+len(" LIMIT "):]) &&
+			reply.Result.SQL == fmt.Sprintf("%s LIMIT %d", req.SQL[:at], bound.SQLLimit)
+	}
+	return proven && strings.EqualFold(string(req.Dialect), dialect) &&
+		bound.Source == source && bound.Rebound == (req.Rebound != nil) && bound.Cap == rowCap && bound.ProbeRequested == probe
 }
 
 // ConsumeClarification consumes a previously-issued clarification by selecting
@@ -61,18 +130,17 @@ func (c *AkumaClient) ConsumeClarification(ctx context.Context, req *AkumaIntera
 	if strings.TrimSpace(req.ClarificationToken) == "" {
 		return nil, &KaizenError{Message: "clarificationToken is required", Code: "INVALID_REQUEST"}
 	}
+	if isStatelessToken(req.ClarificationToken) {
+		return nil, invalidTurn("this clarification is stateless: answer it with AnswerClarification and QueryInteractive")
+	}
 	if strings.TrimSpace(req.OptionID) == "" {
 		return nil, &KaizenError{Message: "optionId is required", Code: "INVALID_REQUEST"}
 	}
 	if strings.TrimSpace(req.IdempotencyKey) == "" {
 		return nil, &KaizenError{Message: "IdempotencyKey is required for consume", Code: "INVALID_REQUEST"}
 	}
-	body := map[string]string{
-		"clarificationToken": req.ClarificationToken,
-		"optionId":           req.OptionID,
-	}
 	headers := map[string]string{"Idempotency-Key": req.IdempotencyKey}
-	data, err := c.http.requestWithHeaders(ctx, "POST", "/v1/akuma/queries/interactive", body, headers)
+	data, err := c.http.requestWithHeaders(ctx, "POST", "/v1/akuma/queries/interactive", req, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -130,8 +198,25 @@ func parseAkumaInteractiveResponse(data []byte) (*AkumaInteractiveQueryResponse,
 		}
 		resp.TenantScope = receipt
 	}
-	if status == AkumaInteractiveQueryStatusCompleted && resp.Code == "tenant_scope_unproven" {
-		return nil, &KaizenError{Message: "completed query cannot have unproven tenant scope", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	validBound := true
+	if raw, exists := rawEnvelope["rowBound"]; exists {
+		resp.RowBound, validBound = akumaDecodeRowBound(raw)
+		validBound = validBound && resp.TenantScope != nil
+	}
+	if !validBound || resp.TenantScope != nil && !resp.RowBound.matches(tenantScopeCheckers[resp.TenantScope.Checker]) {
+		return nil, &KaizenError{Message: "invalid interactive rowBound", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	if status == AkumaInteractiveQueryStatusCompleted && (resp.Code == "tenant_scope_unproven" || resp.Code == "row_bound_unproven") {
+		return nil, &KaizenError{Message: "completed query cannot have an unproven code", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	if status == AkumaInteractiveQueryStatusCompleted && resp.Code == "reporting_contract_unproven" {
+		return nil, &KaizenError{Message: "completed query cannot have an unproven reporting contract", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	if status == AkumaInteractiveQueryStatusCompleted && resp.Code == AkumaCodeJoinFanoutUnproven {
+		return nil, &KaizenError{Message: "completed query cannot have unproven totals", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	if !akumaDecodePresent(rawEnvelope, map[string]interface{}{"reporting": &resp.Reporting, "columnMetadata": &resp.ColumnMetadata}) || !resp.validReporting() {
+		return nil, &KaizenError{Message: "invalid interactive reporting or columnMetadata", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
 	}
 	if metric := bytes.TrimSpace(rawEnvelope["metric"]); (status == AkumaInteractiveQueryStatusCompleted || status == AkumaInteractiveQueryStatusRejected || status == AkumaInteractiveQueryStatusNeedsClarification || status == AkumaInteractiveQueryStatusAbstained) && len(metric) > 0 && string(metric) != "null" {
 		if err := json.Unmarshal(metric, &resp.Metric); err != nil {
@@ -318,8 +403,33 @@ func parseAkumaInteractiveResponse(data []byte) (*AkumaInteractiveQueryResponse,
 				Data:    parseAPIErrorData(data),
 			}
 		}
+		if !resp.Clarification.validStatelessForm() {
+			return nil, &KaizenError{Message: "invalid stateless clarification", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+		}
+	}
+	if err := resp.parseReceipt(data); err != nil {
+		return nil, err
 	}
 	return &resp, nil
+}
+
+// parseReceipt reads the two members that describe the proven SQL. The rest of
+// the envelope has been parsed.
+func (r *AkumaInteractiveQueryResponse) parseReceipt(data []byte) error {
+	if raw, exists := r.RawResponse["scopeSummary"]; exists {
+		summary, ok := akumaDecodeScopeSummary(raw)
+		if !ok || r.TenantScope == nil {
+			return &KaizenError{Message: "invalid interactive scopeSummary", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+		}
+		r.ScopeSummary = summary
+	}
+	if raw, exists := r.RawResponse["receipt"]; exists {
+		if json.Unmarshal(raw, &r.Receipt) != nil || r.TenantScope == nil ||
+			!validReceipt(r.Receipt, r.Result.SQL, r.TenantScope, r.RowBound, r.Reporting) {
+			return &KaizenError{Message: "invalid interactive receipt", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+		}
+	}
+	return nil
 }
 
 // akumaConfirmedDecodeEntries returns the raw entries of an interactive
@@ -766,10 +876,15 @@ func parseAkumaConfirmedDecodeArrays(rawEnvelope map[string]json.RawMessage, dat
 }
 
 func akumaTenantPath(sourceID, resource string) (string, error) {
-	if sourceID == "" || sourceID == "." || sourceID == ".." || strings.ContainsAny(sourceID, "/?#") || strings.IndexFunc(sourceID, unicode.IsSpace) >= 0 {
+	if !akumaPathID(sourceID) {
 		return "", &KaizenError{Message: "invalid sourceID", Code: "INVALID_REQUEST"}
 	}
 	return "/v1/akuma/sources/" + url.PathEscape(sourceID) + "/" + resource, nil
+}
+
+// akumaPathID reports whether an ID can only be one segment of a path.
+func akumaPathID(id string) bool {
+	return id != "" && id != "." && id != ".." && !strings.ContainsAny(id, "/?#") && strings.IndexFunc(id, unicode.IsSpace) < 0
 }
 
 func (p *AkumaTenantPolicyInput) valid() bool {
@@ -785,6 +900,9 @@ func (p *AkumaTenantPolicyInput) valid() bool {
 			seen[name] = true
 		}
 	}
+	if p.TableScopes != nil && (!validAkumaTableScopes(*p.TableScopes) || p.Mode != "column_scope" && len(*p.TableScopes) != 0) {
+		return false
+	}
 	switch p.Mode {
 	case "column_scope":
 		return p.TenantColumn != nil && !akumaAnyBlank(*p.TenantColumn) && p.TenantValueType != nil &&
@@ -799,14 +917,70 @@ func (p *AkumaTenantPolicyInput) valid() bool {
 	return false
 }
 
+// validAkumaTableScopes checks the shape of the scopes. A nil map is refused: it
+// is neither "leave the member out" nor "remove the scopes".
+func validAkumaTableScopes(scopes map[string]AkumaTableScope) bool {
+	if scopes == nil || len(scopes) > 100 {
+		return false
+	}
+	for table, scope := range scopes {
+		if akumaAnyBlank(table) || (scope.TenantColumn == "") == (scope.Via == nil) || scope.TenantColumn != "" && akumaAnyBlank(scope.TenantColumn) ||
+			scope.Via != nil && akumaAnyBlank(scope.Via.Column, scope.Via.Parent, scope.Via.ParentKey) {
+			return false
+		}
+	}
+	return true
+}
+
+// akumaDecodeTenantPolicyInput reads the writable fields of a policy that the
+// API returned.
+func akumaDecodeTenantPolicyInput(raw json.RawMessage, policy *AkumaTenantPolicyInput) bool {
+	return akumaDecodePolicyFields(raw, policy) && policy.valid()
+}
+
+// akumaDecodePolicyFields reads a policy that can break the rules, as a draft's
+// can. The shape of its tableScopes is checked all the same. It keeps the
+// difference between no tableScopes and {}.
+func akumaDecodePolicyFields(raw json.RawMessage, policy *AkumaTenantPolicyInput) bool {
+	members, ok := akumaRawMembers(raw)
+	// A JSON null has a non-nil RawMessage, unlike an omitted policy field.
+	if !ok || members["tenantColumn"] == nil || members["tenantValueType"] == nil ||
+		members["rlsSessionSetting"] == nil || members["tenantSchemaPrefix"] == nil || !akumaUnmarshalExact(raw, policy) ||
+		policy.AllowedTables == nil || policy.SharedReferenceTables == nil || policy.SharedReferenceSchemas == nil {
+		return false
+	}
+	if scopes, present := members["tableScopes"]; present {
+		entries, ok := akumaRawMembers(scopes)
+		if !ok || !validAkumaTableScopes(*policy.TableScopes) {
+			return false
+		}
+		for _, entry := range entries {
+			// Exactly one of the two members, and a null one is there, too.
+			scope, _ := akumaRawMembers(entry)
+			if (scope["tenantColumn"] == nil) == (scope["via"] == nil) || !akumaExactKeys(entry, reflect.TypeOf(AkumaTableScope{})) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func akumaDecodeTenantPolicyWarning(entry json.RawMessage) (warning AkumaTenantPolicyWarning, ok bool) {
+	return warning, !akumaRawNull(entry) && akumaUnmarshalExact(entry, &warning) && !akumaAnyBlank(warning.Code)
+}
+
+func akumaDecodeTableResolution(entry json.RawMessage) (resolution AkumaTableResolution, ok bool) {
+	members, ok := akumaRawMembers(entry)
+	return resolution, ok && !akumaRawNull(members["depth"]) && akumaUnmarshalExact(entry, &resolution) &&
+		!akumaAnyBlank(resolution.Table, resolution.Kind) && resolution.Depth >= 0 && resolution.Evidence != nil
+}
+
 func parseAkumaTenantPolicy(data []byte) (*AkumaSourceTenantPolicy, error) {
 	var policy AkumaSourceTenantPolicy
 	members, ok := akumaRawMembers(data)
-	// A JSON null has a non-nil RawMessage, unlike an omitted policy field.
-	if !ok || members["tenantColumn"] == nil || members["tenantValueType"] == nil ||
-		members["rlsSessionSetting"] == nil || members["tenantSchemaPrefix"] == nil ||
-		!akumaUnmarshalExact(data, &policy.AkumaTenantPolicyInput) || !policy.valid() ||
-		policy.AllowedTables == nil || policy.SharedReferenceTables == nil || policy.SharedReferenceSchemas == nil ||
+	warnings, warningsOK := akumaDecodeArray(members["warnings"], akumaDecodeTenantPolicyWarning)
+	policy.Warnings = warnings
+	if !ok || !warningsOK || members["warnings"] != nil && warnings == nil || !akumaDecodeTenantPolicyInput(data, &policy.AkumaTenantPolicyInput) ||
 		!akumaDecodeExact(members, map[string]interface{}{
 			"sourceId": &policy.SourceID, "policyRevision": &policy.PolicyRevision,
 			"createdAt": &policy.CreatedAt, "updatedAt": &policy.UpdatedAt,
@@ -814,6 +988,93 @@ func parseAkumaTenantPolicy(data []byte) (*AkumaSourceTenantPolicy, error) {
 		return nil, &KaizenError{Message: "invalid tenant policy response", Code: "INVALID_RESPONSE"}
 	}
 	return &policy, nil
+}
+
+func parseAkumaReportingContract(data []byte) (*AkumaSourceReportingContract, error) {
+	var view AkumaSourceReportingContract
+	members, ok := akumaRawMembers(data)
+	if !ok || !akumaDecodeExact(members, map[string]interface{}{
+		"sourceId": &view.SourceID, "dialect": &view.Dialect, "formatVersion": &view.FormatVersion,
+		"contractRevision": &view.ContractRevision, "contractHash": &view.ContractHash, "warnings": &view.Warnings,
+		"createdAt": &view.CreatedAt, "updatedAt": &view.UpdatedAt,
+	}) || !akumaDecodeContract(members["contract"], &view.Contract) || !akumaDecodePresent(members, map[string]interface{}{"unchanged": &view.Unchanged}) ||
+		akumaAnyBlank(view.SourceID, view.CreatedAt, view.UpdatedAt) || view.Dialect != "postgres" && view.Dialect != "mysql" ||
+		view.FormatVersion != 1 || view.ContractRevision < 1 || !akumaContractHash.MatchString(view.ContractHash) {
+		return nil, &KaizenError{Message: "invalid reporting contract response", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	return &view, nil
+}
+
+func akumaDecodeContract(raw json.RawMessage, contract *AkumaReportingContract) bool {
+	return !akumaRawNull(raw) && akumaUnmarshalExact(raw, contract) && contract.Version == 1 && contract.Tables != nil
+}
+
+func (c *AkumaClient) reportingContractRequest(ctx context.Context, method, sourceID, resource string, body interface{}) ([]byte, error) {
+	path, err := akumaTenantPath(sourceID, resource)
+	if err != nil {
+		return nil, err
+	}
+	return c.http.request(ctx, method, path, body)
+}
+
+// GetReportingContract reads the source's reporting contract with an owner's
+// key. A source without one returns a KaizenError with status 404.
+func (c *AkumaClient) GetReportingContract(ctx context.Context, sourceID string) (*AkumaSourceReportingContract, error) {
+	data, err := c.reportingContractRequest(ctx, "GET", sourceID, "reporting-contract", nil)
+	if err != nil {
+		return nil, err
+	}
+	return parseAkumaReportingContract(data)
+}
+
+// SetReportingContract stores a contract, which every later tenant answer of the
+// source must satisfy. The problems of an invalid one are in KaizenError.Data.
+func (c *AkumaClient) SetReportingContract(ctx context.Context, sourceID string, contract *AkumaReportingContract, opts *AkumaSetReportingContractOptions) (*AkumaSourceReportingContract, error) {
+	if contract == nil || opts != nil && opts.ExpectedRevision != nil && *opts.ExpectedRevision < 0 {
+		return nil, &KaizenError{Message: "invalid reporting contract request", Code: "INVALID_REQUEST"}
+	}
+	body := struct {
+		Contract         *AkumaReportingContract `json:"contract"`
+		ExpectedRevision *int64                  `json:"expectedRevision,omitempty"`
+	}{Contract: contract}
+	if opts != nil {
+		body.ExpectedRevision = opts.ExpectedRevision
+	}
+	data, err := c.reportingContractRequest(ctx, "PUT", sourceID, "reporting-contract", body)
+	if err != nil {
+		return nil, err
+	}
+	return parseAkumaReportingContract(data)
+}
+
+// DeleteReportingContract removes the contract and returns nil on HTTP 204.
+// Later tenant answers are not checked against one.
+func (c *AkumaClient) DeleteReportingContract(ctx context.Context, sourceID string) error {
+	path, err := akumaTenantPath(sourceID, "reporting-contract")
+	if err != nil {
+		return err
+	}
+	return c.http.deleteNoContent(ctx, path)
+}
+
+// ValidateReportingContract checks a contract against the source's schema and
+// tenant policy, and stores nothing.
+func (c *AkumaClient) ValidateReportingContract(ctx context.Context, sourceID string, contract *AkumaReportingContract) (*AkumaReportingContractValidation, error) {
+	if contract == nil {
+		return nil, &KaizenError{Message: "invalid reporting contract request", Code: "INVALID_REQUEST"}
+	}
+	data, err := c.reportingContractRequest(ctx, "POST", sourceID, "reporting-contract/validate", map[string]interface{}{"contract": contract})
+	if err != nil {
+		return nil, err
+	}
+	var result AkumaReportingContractValidation
+	members, ok := akumaRawMembers(data)
+	if !ok || !akumaDecodeExact(members, map[string]interface{}{
+		"valid": &result.Valid, "contractHash": &result.ContractHash, "warnings": &result.Warnings,
+	}) || !akumaDecodeContract(members["contract"], &result.Contract) || !result.Valid || !akumaContractHash.MatchString(result.ContractHash) {
+		return nil, &KaizenError{Message: "invalid reporting contract validation response", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	return &result, nil
 }
 
 // GetTenantPolicy reads the source owner's current PostgreSQL tenant policy.
@@ -831,18 +1092,60 @@ func (c *AkumaClient) GetTenantPolicy(ctx context.Context, sourceID string) (*Ak
 
 // UpsertTenantPolicy replaces the policy and invalidates earlier tenant tokens.
 func (c *AkumaClient) UpsertTenantPolicy(ctx context.Context, sourceID string, policy *AkumaTenantPolicyInput) (*AkumaSourceTenantPolicy, error) {
+	return c.UpsertTenantPolicyWithOptions(ctx, sourceID, policy, nil)
+}
+
+// UpsertTenantPolicyWithOptions replaces the policy only when the stored one is the
+// revision that was read. Otherwise it returns HTTP 409 with the code
+// "tenant_policy_conflict" and changes nothing: read the policy again. A server
+// without this check returns HTTP 400. Do not send the policy again without it.
+func (c *AkumaClient) UpsertTenantPolicyWithOptions(ctx context.Context, sourceID string, policy *AkumaTenantPolicyInput, opts *TenantPolicyUpsertOptions) (*AkumaSourceTenantPolicy, error) {
 	path, err := akumaTenantPath(sourceID, "tenant-policy")
+	if err != nil {
+		return nil, err
+	}
+	if policy == nil || !policy.valid() || opts != nil && opts.ExpectedRevision != nil && *opts.ExpectedRevision < 0 {
+		return nil, &KaizenError{Message: "invalid tenant policy", Code: "INVALID_REQUEST"}
+	}
+	body := struct {
+		*AkumaTenantPolicyInput
+		ExpectedRevision *int64 `json:"expectedRevision,omitempty"`
+	}{AkumaTenantPolicyInput: policy}
+	if opts != nil {
+		body.ExpectedRevision = opts.ExpectedRevision
+	}
+	data, err := c.http.request(ctx, "PUT", path, body)
+	if err != nil {
+		return nil, err
+	}
+	return parseAkumaTenantPolicy(data)
+}
+
+// ValidateTenantPolicy checks a policy as UpsertTenantPolicy would and stores
+// nothing, so tokens stay valid. The problems of an invalid policy with
+// TableScopes are in KaizenError.Data.
+func (c *AkumaClient) ValidateTenantPolicy(ctx context.Context, sourceID string, policy *AkumaTenantPolicyInput) (*AkumaTenantPolicyValidation, error) {
+	path, err := akumaTenantPath(sourceID, "tenant-policy/validate")
 	if err != nil {
 		return nil, err
 	}
 	if policy == nil || !policy.valid() {
 		return nil, &KaizenError{Message: "invalid tenant policy", Code: "INVALID_REQUEST"}
 	}
-	data, err := c.http.request(ctx, "PUT", path, policy)
+	data, err := c.http.request(ctx, "POST", path, policy)
 	if err != nil {
 		return nil, err
 	}
-	return parseAkumaTenantPolicy(data)
+	var result AkumaTenantPolicyValidation
+	members, _ := akumaRawMembers(data)
+	resolution, resolutionOK := akumaDecodeArray(members["resolution"], akumaDecodeTableResolution)
+	warnings, warningsOK := akumaDecodeArray(members["warnings"], akumaDecodeTenantPolicyWarning)
+	result.Resolution, result.Warnings = resolution, warnings
+	if !akumaDecodeExact(members, map[string]interface{}{"valid": &result.Valid}) || !result.Valid ||
+		!akumaDecodeTenantPolicyInput(members["policy"], &result.Policy) || !resolutionOK || resolution == nil || !warningsOK || warnings == nil {
+		return nil, &KaizenError{Message: "invalid tenant policy validation response", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	return &result, nil
 }
 
 // DeleteTenantPolicy removes the policy and returns nil on HTTP 204.
@@ -854,7 +1157,316 @@ func (c *AkumaClient) DeleteTenantPolicy(ctx context.Context, sourceID string) e
 	return c.http.deleteNoContent(ctx, path)
 }
 
-// MintTenantToken creates a short-lived bearer token for interactive queries.
+// akumaDecodeNullable decodes members that must be present and can be null. Each
+// destination is a pointer to a pointer.
+func akumaDecodeNullable(members map[string]json.RawMessage, fields map[string]interface{}) bool {
+	for key, dst := range fields {
+		if raw, present := members[key]; !present || json.Unmarshal(raw, dst) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func akumaDecodePolicyVersion(raw json.RawMessage) (version AkumaTenantPolicyVersion, ok bool) {
+	members, ok := akumaRawMembers(raw)
+	contract, contractOK := akumaRawMembers(members["reportingContract"])
+	if !ok || !contractOK || !akumaDecodeExact(members, map[string]interface{}{
+		"policyRevision": &version.PolicyRevision, "event": &version.Event, "provenance": &version.Provenance,
+		"recordedAt": &version.RecordedAt, "live": &version.Live,
+	}) || !akumaDecodeNullable(members, map[string]interface{}{
+		"restoredFromRevision": &version.RestoredFromRevision, "policyDigest": &version.PolicyDigest,
+	}) || !akumaDecodeExact(contract, map[string]interface{}{"state": &version.ReportingContract.State}) ||
+		!akumaDecodeNullable(contract, map[string]interface{}{"revision": &version.ReportingContract.Revision, "hash": &version.ReportingContract.Hash}) ||
+		version.PolicyRevision < 1 || akumaAnyBlank(version.Event, version.Provenance, version.RecordedAt, version.ReportingContract.State) ||
+		(version.PolicyDigest == nil) != (version.Event == "deleted") || version.PolicyDigest != nil && !akumaContractHash.MatchString(*version.PolicyDigest) {
+		return version, false
+	}
+	if policy, present := members["policy"]; present {
+		version.Policy = &AkumaTenantPolicyInput{}
+		return version, akumaDecodeTenantPolicyInput(policy, version.Policy)
+	}
+	return version, true
+}
+
+// ListTenantPolicyVersions lists the policies that were live, the newest first.
+// Pass nil for the first page.
+func (c *AkumaClient) ListTenantPolicyVersions(ctx context.Context, sourceID string, opts *AkumaListTenantPolicyVersionsOptions) (*AkumaTenantPolicyVersionList, error) {
+	path, err := akumaTenantPath(sourceID, "tenant-policy/versions")
+	if err != nil {
+		return nil, err
+	}
+	params := url.Values{}
+	if opts != nil {
+		if opts.Limit != nil && (*opts.Limit < 1 || *opts.Limit > 100) || opts.Before != nil && *opts.Before < 1 {
+			return nil, &KaizenError{Message: "invalid tenant policy versions page", Code: "INVALID_REQUEST"}
+		}
+		if opts.Limit != nil {
+			params.Set("limit", strconv.Itoa(*opts.Limit))
+		}
+		if opts.Before != nil {
+			params.Set("before", strconv.FormatInt(*opts.Before, 10))
+		}
+	}
+	if len(params) > 0 {
+		path += "?" + params.Encode()
+	}
+	data, err := c.http.get(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	var page AkumaTenantPolicyVersionList
+	members, _ := akumaRawMembers(data)
+	versions, ok := akumaDecodeArray(members["versions"], akumaDecodePolicyVersion)
+	if page.Versions = versions; !ok || versions == nil || !akumaDecodePresent(members, map[string]interface{}{"nextBefore": &page.NextBefore}) ||
+		page.NextBefore != nil && *page.NextBefore < 1 {
+		return nil, &KaizenError{Message: "invalid tenant policy versions response", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	return &page, nil
+}
+
+func akumaPolicyVersionPath(sourceID string, revision int64, suffix string) (string, error) {
+	path, err := akumaTenantPath(sourceID, "tenant-policy/versions/"+strconv.FormatInt(revision, 10)+suffix)
+	if err == nil && revision < 1 {
+		return "", &KaizenError{Message: "invalid tenant policy revision", Code: "INVALID_REQUEST"}
+	}
+	return path, err
+}
+
+// GetTenantPolicyVersion reads one version with its policy.
+func (c *AkumaClient) GetTenantPolicyVersion(ctx context.Context, sourceID string, revision int64) (*AkumaTenantPolicyVersion, error) {
+	path, err := akumaPolicyVersionPath(sourceID, revision, "")
+	if err != nil {
+		return nil, err
+	}
+	data, err := c.http.get(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	version, ok := akumaDecodePolicyVersion(data)
+	if !ok || version.PolicyRevision != revision || (version.Policy == nil) != (version.Event == "deleted") {
+		return nil, &KaizenError{Message: "invalid tenant policy version response", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	return &version, nil
+}
+
+func akumaPolicyDiffSide(value string) bool {
+	revision, err := strconv.ParseInt(value, 10, 64)
+	return value == "live" || value == "draft" || err == nil && revision >= 1 && strconv.FormatInt(revision, 10) == value
+}
+
+func akumaDecodePolicyChange(raw json.RawMessage) (change AkumaPolicyChange, ok bool) {
+	members, ok := akumaRawMembers(raw)
+	change.From, change.To = members["from"], members["to"]
+	return change, ok && akumaDecodeExact(members, map[string]interface{}{"path": &change.Path, "op": &change.Op}) &&
+		(change.Op == "add" || change.Op == "remove" || change.Op == "replace") &&
+		(change.From == nil) == (change.Op == "add") && (change.To == nil) == (change.Op == "remove")
+}
+
+// DiffTenantPolicyVersions lists what changes from one policy to the other. Each of
+// them is a policy revision, "live" or "draft".
+func (c *AkumaClient) DiffTenantPolicyVersions(ctx context.Context, sourceID, from, to string) (*AkumaPolicyDiff, error) {
+	path, err := akumaTenantPath(sourceID, "tenant-policy/versions/diff")
+	if err != nil {
+		return nil, err
+	}
+	if !akumaPolicyDiffSide(from) || !akumaPolicyDiffSide(to) {
+		return nil, &KaizenError{Message: "invalid tenant policy versions to compare", Code: "INVALID_REQUEST"}
+	}
+	data, err := c.http.get(ctx, path+"?"+url.Values{"from": {from}, "to": {to}}.Encode())
+	if err != nil {
+		return nil, err
+	}
+	var diff AkumaPolicyDiff
+	members, _ := akumaRawMembers(data)
+	changes, ok := akumaDecodeArray(members["changes"], akumaDecodePolicyChange)
+	if diff.Changes = changes; !ok || changes == nil || !akumaDecodeExact(members, map[string]interface{}{"from": &diff.From, "to": &diff.To}) ||
+		diff.From != from || diff.To != to {
+		return nil, &KaizenError{Message: "invalid tenant policy diff response", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	return &diff, nil
+}
+
+func (r *AkumaPolicyReview) valid() bool {
+	return r == nil || akumaContractHash.MatchString(r.PolicyDigest) && akumaContractHash.MatchString(r.SchemaDigest) &&
+		(r.ContractHash == nil || akumaContractHash.MatchString(*r.ContractHash))
+}
+
+func akumaDecodeContractIdentity(members map[string]json.RawMessage, key string, identity **AkumaContractIdentity) bool {
+	raw, present := members[key]
+	if !present || string(bytes.TrimSpace(raw)) == "null" {
+		return present
+	}
+	var value AkumaContractIdentity
+	fields, ok := akumaRawMembers(raw)
+	*identity = &value
+	return ok && akumaDecodeExact(fields, map[string]interface{}{"revision": &value.Revision, "hash": &value.Hash}) &&
+		value.Revision >= 1 && akumaContractHash.MatchString(value.Hash)
+}
+
+// parseAkumaWrittenPolicy reads what a restore and an activation have in common.
+func parseAkumaWrittenPolicy(data []byte, contractKey string, contract **AkumaContractIdentity, tokensInvalidated *bool) (*AkumaSourceTenantPolicy, map[string]json.RawMessage, error) {
+	policy, err := parseAkumaTenantPolicy(data)
+	members, _ := akumaRawMembers(data)
+	if err != nil || policy.Warnings == nil || !akumaDecodeExact(members, map[string]interface{}{"tokensInvalidated": tokensInvalidated}) || !*tokensInvalidated ||
+		!akumaDecodeContractIdentity(members, contractKey, contract) {
+		return nil, nil, &KaizenError{Message: "invalid tenant policy response", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	return policy, members, nil
+}
+
+// RestoreTenantPolicyVersion makes the policy of an earlier version the live one.
+// It is stored as a new revision, so every earlier tenant token becomes invalid.
+// The reporting contract stays as it is. When a revision in req is not the live
+// one, it returns HTTP 409 and changes nothing: read both again.
+func (c *AkumaClient) RestoreTenantPolicyVersion(ctx context.Context, sourceID string, revision int64, req *AkumaRestoreTenantPolicyRequest) (*AkumaRestoredTenantPolicy, error) {
+	path, err := akumaPolicyVersionPath(sourceID, revision, "/restore")
+	if err != nil {
+		return nil, err
+	}
+	if req == nil || req.ExpectedPolicyRevision < 0 || req.ExpectedContractRevision < 0 || !req.Reviewed.valid() {
+		return nil, &KaizenError{Message: "invalid tenant policy restore request", Code: "INVALID_REQUEST"}
+	}
+	data, err := c.http.post(ctx, path, req)
+	if err != nil {
+		return nil, err
+	}
+	var restored AkumaRestoredTenantPolicy
+	policy, members, err := parseAkumaWrittenPolicy(data, "contractKept", &restored.ContractKept, &restored.TokensInvalidated)
+	if err != nil {
+		return nil, err
+	}
+	if !akumaDecodeExact(members, map[string]interface{}{"restoredFromRevision": &restored.RestoredFromRevision}) || restored.RestoredFromRevision != revision {
+		return nil, &KaizenError{Message: "invalid tenant policy restore response", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	restored.AkumaSourceTenantPolicy = *policy
+	return &restored, nil
+}
+
+func akumaDecodePolicyProblem(raw json.RawMessage) (problem AkumaPolicyProblem, ok bool) {
+	members, ok := akumaRawMembers(raw)
+	return problem, ok && akumaDecodeExact(members, map[string]interface{}{"path": &problem.Path, "code": &problem.Code}) &&
+		akumaDecodePresent(members, map[string]interface{}{"detail": &problem.Detail}) && !akumaAnyBlank(problem.Code)
+}
+
+func parseAkumaTenantPolicyDraft(data []byte) (*AkumaTenantPolicyDraft, error) {
+	var draft AkumaTenantPolicyDraft
+	contract := &draft.ReportingContract
+	members, _ := akumaRawMembers(data)
+	proposed, _ := akumaRawMembers(members["reportingContract"])
+	policy, _ := akumaRawMembers(members["policy"])
+	problems, problemsOK := akumaDecodeArray(members["problems"], akumaDecodePolicyProblem)
+	warnings, warningsOK := akumaDecodeArray(members["warnings"], akumaDecodeTenantPolicyWarning)
+	draft.Problems, draft.Warnings = problems, warnings
+	ok := akumaDecodeExact(members, map[string]interface{}{
+		"draftId": &draft.DraftID, "draftVersion": &draft.DraftVersion, "draftDigest": &draft.DraftDigest, "valid": &draft.Valid, "updatedAt": &draft.UpdatedAt,
+	}) && akumaDecodeNullable(members, map[string]interface{}{
+		"basePolicyRevision": &draft.BasePolicyRevision, "baseContractRevision": &draft.BaseContractRevision,
+	}) && !akumaRawNull(policy["mode"]) && akumaDecodePolicyFields(members["policy"], &draft.Policy) &&
+		akumaDecodeExact(proposed, map[string]interface{}{"disposition": &contract.Disposition, "warnings": &contract.Warnings}) &&
+		akumaDecodePresent(proposed, map[string]interface{}{"contractHash": &contract.ContractHash}) &&
+		problemsOK && problems != nil && warningsOK && warnings != nil &&
+		draft.DraftVersion >= 1 && !akumaAnyBlank(draft.DraftID, draft.UpdatedAt) && akumaContractHash.MatchString(draft.DraftDigest)
+	switch contract.Disposition {
+	case "replace":
+		contract.Contract = &AkumaReportingContract{}
+		ok = ok && akumaDecodeContract(proposed["contract"], contract.Contract) && akumaContractHash.MatchString(contract.ContractHash)
+	case "keep", "remove":
+		ok = ok && proposed["contract"] == nil && proposed["contractHash"] == nil
+	default:
+		ok = false
+	}
+	if !ok {
+		return nil, &KaizenError{Message: "invalid tenant policy draft response", Code: "INVALID_RESPONSE", Data: parseAPIErrorData(data)}
+	}
+	return &draft, nil
+}
+
+// GetTenantPolicyDraft reads the source's draft, and checks it against what is live
+// now. A source without a draft returns a KaizenError with status 404.
+func (c *AkumaClient) GetTenantPolicyDraft(ctx context.Context, sourceID string) (*AkumaTenantPolicyDraft, error) {
+	path, err := akumaTenantPath(sourceID, "tenant-policy/draft")
+	if err != nil {
+		return nil, err
+	}
+	data, err := c.http.get(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	return parseAkumaTenantPolicyDraft(data)
+}
+
+func (d *AkumaTenantPolicyDraftInput) valid() bool {
+	if d == nil || d.Policy.TableScopes != nil && !validAkumaTableScopes(*d.Policy.TableScopes) ||
+		d.ExpectedDraftID != nil && akumaAnyBlank(*d.ExpectedDraftID) || d.ExpectedDraftVersion != nil && *d.ExpectedDraftVersion < 0 {
+		return false
+	}
+	if contract := d.ReportingContract; contract != nil {
+		switch contract.Disposition {
+		case "replace":
+			return contract.Contract != nil
+		case "keep", "remove":
+			return contract.Contract == nil
+		}
+		return false
+	}
+	return true
+}
+
+// SetTenantPolicyDraft stores the source's draft, or replaces it. The live policy
+// does not change. A policy that breaks the rules is stored, and the draft's Problems
+// say why it cannot be activated.
+func (c *AkumaClient) SetTenantPolicyDraft(ctx context.Context, sourceID string, draft *AkumaTenantPolicyDraftInput) (*AkumaTenantPolicyDraft, error) {
+	path, err := akumaTenantPath(sourceID, "tenant-policy/draft")
+	if err != nil {
+		return nil, err
+	}
+	if !draft.valid() {
+		return nil, &KaizenError{Message: "invalid tenant policy draft", Code: "INVALID_REQUEST"}
+	}
+	data, err := c.http.request(ctx, "PUT", path, draft)
+	if err != nil {
+		return nil, err
+	}
+	return parseAkumaTenantPolicyDraft(data)
+}
+
+// DeleteTenantPolicyDraft discards the draft and returns nil on HTTP 204.
+func (c *AkumaClient) DeleteTenantPolicyDraft(ctx context.Context, sourceID string) error {
+	path, err := akumaTenantPath(sourceID, "tenant-policy/draft")
+	if err != nil {
+		return err
+	}
+	return c.http.deleteNoContent(ctx, path)
+}
+
+// ActivateTenantPolicyDraft makes the draft the live policy, with what it says about
+// the reporting contract, and discards it. Every earlier tenant token becomes
+// invalid. When the draft or a revision in req is not the current one, it returns
+// HTTP 409 and changes nothing: read them again.
+func (c *AkumaClient) ActivateTenantPolicyDraft(ctx context.Context, sourceID string, req *AkumaActivateTenantPolicyDraftRequest) (*AkumaActivatedTenantPolicy, error) {
+	path, err := akumaTenantPath(sourceID, "tenant-policy/draft/activate")
+	if err != nil {
+		return nil, err
+	}
+	if req == nil || akumaAnyBlank(req.DraftID) || !akumaContractHash.MatchString(req.DraftDigest) || req.ExpectedPolicyRevision < 0 ||
+		req.ExpectedContractRevision < 0 || !req.Reviewed.valid() {
+		return nil, &KaizenError{Message: "invalid tenant policy activation request", Code: "INVALID_REQUEST"}
+	}
+	data, err := c.http.post(ctx, path, req)
+	if err != nil {
+		return nil, err
+	}
+	var activated AkumaActivatedTenantPolicy
+	policy, _, err := parseAkumaWrittenPolicy(data, "reportingContract", &activated.ReportingContract, &activated.TokensInvalidated)
+	if err != nil {
+		return nil, err
+	}
+	activated.AkumaSourceTenantPolicy = *policy
+	return &activated, nil
+}
+
+// MintTenantToken creates a short-lived bearer token for one tenant.
 func (c *AkumaClient) MintTenantToken(ctx context.Context, sourceID string, req *AkumaTenantTokenRequest) (*AkumaTenantTokenResponse, error) {
 	path, err := akumaTenantPath(sourceID, "tenant-tokens")
 	if err != nil {
@@ -863,7 +1475,9 @@ func (c *AkumaClient) MintTenantToken(ctx context.Context, sourceID string, req 
 	if req == nil || (req.TenantValue == nil) == (req.TenantSchema == nil) ||
 		req.TenantValue != nil && akumaAnyBlank(*req.TenantValue) ||
 		req.TenantSchema != nil && akumaAnyBlank(*req.TenantSchema) ||
-		req.TTLSeconds != nil && (*req.TTLSeconds < 60 || *req.TTLSeconds > 86400) {
+		req.TTLSeconds != nil && (*req.TTLSeconds < 60 || *req.TTLSeconds > 86400) ||
+		req.Timezone != nil && !akumaValidTimezone(*req.Timezone) ||
+		req.ExportMaxRows != 0 && (req.ExportMaxRows <= akumaDefaultRowCap || req.ExportMaxRows > 100000) {
 		return nil, &KaizenError{Message: "invalid tenant token request", Code: "INVALID_REQUEST"}
 	}
 	data, err := c.http.post(ctx, path, req)
@@ -871,8 +1485,11 @@ func (c *AkumaClient) MintTenantToken(ctx context.Context, sourceID string, req 
 		return nil, err
 	}
 	var token AkumaTenantTokenResponse
+	members, _ := akumaRawMembers(data)
+	_, zoned := members["timezone"]
 	if !akumaUnmarshalExact(data, &token) || !strings.HasPrefix(token.Token, "kzt_v1.") || akumaAnyBlank(token.SourceID, token.ExpiresAt) ||
-		token.PolicyRevision < 1 || (token.Mode != "column_scope" && token.Mode != "schema_per_tenant") {
+		token.PolicyRevision < 1 || token.ExportMaxRows != req.ExportMaxRows || (token.Mode != "column_scope" && token.Mode != "schema_per_tenant") ||
+		zoned != (req.Timezone != nil) || zoned && token.Timezone != *req.Timezone {
 		return nil, &KaizenError{Message: "invalid tenant token response", Code: "INVALID_RESPONSE"}
 	}
 	return &token, nil
@@ -953,11 +1570,258 @@ func akumaDecodeTenantScope(raw json.RawMessage) (*AkumaTenantScopeReceipt, bool
 	return &r, true
 }
 
+// tenantScopeChecker is what a tenantScope.checker says: the SQL's database,
+// whether the server ran it in a transaction, whether it needs the time zone of
+// the reply, and whether it asks for one row more than the cap.
+type tenantScopeChecker struct{ mysql, dbTxn, sessionTZ, rowProbe bool }
+
+// tenantScopeCheckers holds every checker value, looked up whole and never
+// split. It is the only place that names one. Any other value is invalid.
+var tenantScopeCheckers = map[string]tenantScopeChecker{
+	"sql_parser_pg":                             {},
+	"sql_parser_pg+db_txn":                      {dbTxn: true},
+	"sql_parser_pg+session_tz":                  {sessionTZ: true},
+	"sql_parser_pg+db_txn+session_tz":           {dbTxn: true, sessionTZ: true},
+	"sql_parser_pg+row_probe":                   {rowProbe: true},
+	"sql_parser_pg+db_txn+row_probe":            {dbTxn: true, rowProbe: true},
+	"sql_parser_pg+session_tz+row_probe":        {sessionTZ: true, rowProbe: true},
+	"sql_parser_pg+db_txn+session_tz+row_probe": {dbTxn: true, sessionTZ: true, rowProbe: true},
+	"sql_parser_mysql":                          {mysql: true},
+	"sql_parser_mysql+row_probe":                {mysql: true, rowProbe: true},
+}
+
+// The mode alone decides rlsArmed. An armed setting needs a transaction, but the
+// server also runs SQL in one without arming a setting.
 func (r *AkumaTenantScopeReceipt) valid() bool {
-	return r != nil && r.Verified && r.ScopedTables >= 0 && r.SharedReferenceTables >= 0 &&
+	if r == nil {
+		return false
+	}
+	checker, ok := tenantScopeCheckers[r.Checker]
+	return ok && r.Verified && r.ScopedTables >= 0 && r.SharedReferenceTables >= 0 &&
 		(r.Mode == "column_ast" || r.Mode == "column_ast_and_rls" || r.Mode == "schema_per_tenant") &&
-		r.RLSArmed == (r.Mode == "column_ast_and_rls") && (!r.RLSArmed || r.Checker == "sql_parser_pg+db_txn") &&
-		(r.Checker == "sql_parser_pg" || r.Checker == "sql_parser_pg+db_txn" || r.Checker == "sql_parser_mysql")
+		r.RLSArmed == (r.Mode == "column_ast_and_rls") && (!r.RLSArmed || checker.dbTxn)
+}
+
+func akumaDecodeRowBound(raw json.RawMessage) (*AkumaRowBound, bool) {
+	var b AkumaRowBound
+	fields, ok := akumaRawMembers(raw)
+	if !ok || !akumaDecodeExact(fields, map[string]interface{}{
+		"cap": &b.Cap, "sqlLimit": &b.SQLLimit, "source": &b.Source, "probe": &b.Probe, "probeRequested": &b.ProbeRequested,
+	}) {
+		return nil, false
+	}
+	for name, out := range map[string]any{"offset": &b.Offset, "rebound": &b.Rebound} {
+		if value, exists := fields[name]; exists && (akumaRawNull(value) || json.Unmarshal(value, out) != nil) {
+			return nil, false
+		}
+	}
+	return &b, true
+}
+
+// akumaDefaultRowCap is the largest cap a request gets without declaring the
+// row probe, and the most rows the buffered runners hold in memory.
+const akumaDefaultRowCap = 1000
+
+// matches reports whether the bound is one the server issues with this checker.
+// Only a reply without a probe may omit it.
+func (b *AkumaRowBound) matches(checker tenantScopeChecker) bool {
+	if b == nil {
+		return !checker.rowProbe
+	}
+	if b.Cap < 1 || b.SQLLimit < 1 || b.Offset != nil && *b.Offset < 0 || b.Probe != checker.rowProbe ||
+		b.Source != "injected" && b.Source != "query" && b.Source != "saved" ||
+		b.Rebound && b.Source != "injected" || b.Cap > akumaDefaultRowCap && !b.ProbeRequested {
+		return false
+	}
+	if b.Probe {
+		return b.ProbeRequested && b.SQLLimit-1 == b.Cap
+	}
+	return b.SQLLimit <= b.Cap
+}
+
+var (
+	akumaContractHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	akumaTimezone     = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,2}$`)
+)
+
+// akumaValidTimezone has the server's limit of 64 bytes.
+func akumaValidTimezone(name string) bool { return len(name) <= 64 && akumaTimezone.MatchString(name) }
+
+// akumaDecodePresent decodes the members that exist. Null is not a value.
+func akumaDecodePresent(members map[string]json.RawMessage, fields map[string]interface{}) bool {
+	for key, dst := range fields {
+		if raw, present := members[key]; present && (akumaRawNull(raw) || json.Unmarshal(raw, dst) != nil) {
+			return false
+		}
+	}
+	return true
+}
+
+// UnmarshalJSON refuses a receipt without a member that every receipt has, or
+// with null or the zero value for one that can be absent. A Go struct reads each
+// as the zero value, so without this a reply from encoding/json could pass
+// validReporting, which checks the values. Unknown members are ignored.
+func (r *AkumaReportingReceipt) UnmarshalJSON(raw []byte) error {
+	var decoded AkumaReportingReceipt
+	var rules, measures json.RawMessage
+	members, ok := akumaRawMembers(raw)
+	ok = ok && akumaDecodeExact(members, map[string]interface{}{"verified": &decoded.Verified, "checker": &decoded.Checker, "rules": &rules}) &&
+		akumaDecodePresent(members, map[string]interface{}{
+			"contractRevision": &decoded.ContractRevision, "contractHash": &decoded.ContractHash, "timezone": &decoded.Timezone,
+		}) && (members["contractRevision"] == nil || decoded.ContractRevision != 0) &&
+		(members["contractHash"] == nil || decoded.ContractHash != "") && (members["timezone"] == nil || decoded.Timezone != "")
+	if ok {
+		members, ok = akumaRawMembers(rules)
+	}
+	ok = ok && akumaDecodeExact(members, map[string]interface{}{
+		"requiredFilters": &decoded.Rules.RequiredFilters, "enumColumns": &decoded.Rules.EnumColumns, "unitColumns": &decoded.Rules.UnitColumns, "measures": &measures,
+	})
+	if ok {
+		decoded.Rules.Measures, ok = akumaDecodeArray(measures, akumaDecodeString)
+	}
+	if !ok {
+		return &KaizenError{Message: "invalid interactive reporting", Code: "INVALID_RESPONSE"}
+	}
+	*r = decoded
+	return nil
+}
+
+// UnmarshalJSON refuses null for reporting, which a pointer reads as no receipt,
+// so that ExecuteVerified would run the SQL as if the source had no contract.
+// AkumaColumnMetadataList refuses null for columnMetadata. An error leaves a new
+// reply empty, which ExecuteVerified refuses too.
+func (r *AkumaInteractiveQueryResponse) UnmarshalJSON(raw []byte) error {
+	type plain AkumaInteractiveQueryResponse
+	decoded := struct {
+		plain
+		Reporting json.RawMessage `json:"reporting"`
+	}{plain: plain(*r)}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	if decoded.Reporting != nil {
+		if akumaRawNull(decoded.Reporting) {
+			return &KaizenError{Message: "invalid interactive reporting", Code: "INVALID_RESPONSE"}
+		}
+		if err := json.Unmarshal(decoded.Reporting, &decoded.plain.Reporting); err != nil {
+			return err
+		}
+	}
+	*r = AkumaInteractiveQueryResponse(decoded.plain)
+	return nil
+}
+
+// UnmarshalJSON refuses null, which a slice reads as no metadata.
+func (l *AkumaColumnMetadataList) UnmarshalJSON(raw []byte) error {
+	entries, ok := akumaDecodeArray(raw, akumaDecodeColumnMetadata)
+	if !ok || entries == nil {
+		return &KaizenError{Message: "invalid interactive columnMetadata", Code: "INVALID_RESPONSE"}
+	}
+	*l = entries
+	return nil
+}
+
+// UnmarshalJSON refuses a missing or null member that every entry has.
+func (m *AkumaColumnMetadata) UnmarshalJSON(raw []byte) error {
+	decoded, ok := akumaDecodeColumnMetadata(raw)
+	if !ok {
+		return &KaizenError{Message: "invalid interactive columnMetadata", Code: "INVALID_RESPONSE"}
+	}
+	*m = decoded
+	return nil
+}
+
+func akumaDecodeString(raw json.RawMessage) (value string, ok bool) {
+	return value, !akumaRawNull(raw) && json.Unmarshal(raw, &value) == nil
+}
+
+func akumaDecodeColumnMetadata(raw json.RawMessage) (AkumaColumnMetadata, bool) {
+	var m AkumaColumnMetadata
+	members, ok := akumaRawMembers(raw)
+	if !ok || !akumaDecodeExact(members, map[string]interface{}{"index": &m.Index, "name": &m.Name}) || !akumaDecodePresent(members, map[string]interface{}{
+		"table": &m.Table, "column": &m.Column, "aggregate": &m.Aggregate, "measure": &m.Measure,
+	}) {
+		return m, false
+	}
+	if raw, present := members["enum"]; present {
+		var values map[string]json.RawMessage
+		m.Enum = &AkumaColumnEnum{Values: map[string]string{}}
+		enum, ok := akumaRawMembers(raw)
+		if !ok || !akumaDecodeExact(enum, map[string]interface{}{"type": &m.Enum.Type, "values": &values}) {
+			return m, false
+		}
+		for code, raw := range values {
+			if m.Enum.Values[code], ok = akumaDecodeString(raw); !ok {
+				return m, false
+			}
+		}
+	}
+	if raw, present := members["unit"]; present {
+		m.Unit = &AkumaColumnUnit{}
+		unit, ok := akumaRawMembers(raw)
+		if !ok || !akumaDecodeExact(unit, map[string]interface{}{"unit": &m.Unit.Unit, "scale": &m.Unit.Scale}) || !akumaDecodePresent(unit, map[string]interface{}{
+			"currencyColumn": &m.Unit.CurrencyColumn, "currency": &m.Unit.Currency, "currencyOutput": &m.Unit.CurrencyOutput,
+		}) || unit["currencyOutput"] != nil && m.Unit.CurrencyOutput == "" {
+			return m, false
+		}
+	}
+	return m, true
+}
+
+// validReporting checks the values of Reporting and ColumnMetadata, on a parsed
+// reply and again before ExecuteVerified, whose caller can build or change one.
+func (r *AkumaInteractiveQueryResponse) validReporting() bool {
+	if r.Reporting == nil {
+		return r.ColumnMetadata == nil && (r.TenantScope == nil || !tenantScopeCheckers[r.TenantScope.Checker].sessionTZ)
+	}
+	if r.Status != AkumaInteractiveQueryStatusCompleted || r.Code != "" || !r.TenantScope.valid() {
+		return false
+	}
+	tenant, checker := tenantScopeCheckers[r.TenantScope.Checker], "reporting_ast_pg"
+	if tenant.mysql {
+		checker = "reporting_ast_mysql"
+	}
+	receipt, rules := r.Reporting, r.Reporting.Rules
+	if !receipt.Verified || receipt.Checker != checker || rules.RequiredFilters < 0 || rules.EnumColumns < 0 || rules.UnitColumns < 0 || rules.Measures == nil {
+		return false
+	}
+	// A receipt names a contract, a time zone or both.
+	if (receipt.Timezone != "") != tenant.sessionTZ || tenant.sessionTZ && !akumaValidTimezone(receipt.Timezone) {
+		return false
+	}
+	if receipt.ContractRevision == 0 && receipt.ContractHash == "" {
+		return tenant.sessionTZ && r.ColumnMetadata == nil
+	}
+	if receipt.ContractRevision < 1 || !akumaContractHash.MatchString(receipt.ContractHash) {
+		return false
+	}
+	names, indexes := make(map[string]int), make(map[int]bool)
+	for _, column := range r.ColumnMetadata {
+		if column.Index < 0 || indexes[column.Index] || column.Enum != nil && (column.Enum.Values == nil || column.Enum.Type != "integer" && column.Enum.Type != "string") {
+			return false
+		}
+		indexes[column.Index] = true
+		names[column.Name]++
+	}
+	for _, column := range r.ColumnMetadata {
+		if column.Unit == nil {
+			continue
+		}
+		if column.Unit.Unit != "minor" || column.Unit.Scale < 0 || column.Unit.Scale > 6 {
+			return false
+		}
+		// The currency is read from exactly one other column.
+		if output := column.Unit.CurrencyOutput; output != "" {
+			others := names[output]
+			if column.Name == output {
+				others--
+			}
+			if others != 1 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // akumaConfirmedDecodesPath is a source's confirmed-decode route, with the

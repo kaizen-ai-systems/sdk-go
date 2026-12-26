@@ -21,6 +21,8 @@ type verifiedDB struct {
 	driver.Conn
 	calls   [][]any
 	fail    string
+	failure error  // of fail, if not its own text
+	onRun   func() // runs before the prepared statement does
 	columns []string
 	types   []string
 	rows    [][]driver.Value
@@ -36,6 +38,9 @@ func (d *verifiedDB) record(query string, args ...driver.NamedValue) error {
 	}
 	d.calls = append(d.calls, call)
 	if d.fail == query {
+		if d.failure != nil {
+			return d.failure
+		}
 		return errors.New(query)
 	}
 	return nil
@@ -64,6 +69,9 @@ type verifiedStmt struct {
 func (s *verifiedStmt) NumInput() int { return 0 }
 func (s *verifiedStmt) Close() error  { return s.db.record("close stmt") }
 func (s *verifiedStmt) QueryContext(_ context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if s.db.onRun != nil {
+		s.db.onRun()
+	}
 	return &verifiedRows{s.db}, s.db.record(s.query, args...)
 }
 
@@ -84,6 +92,9 @@ func (r *verifiedRows) ColumnTypeDatabaseTypeName(i int) string {
 func (r *verifiedRows) Close() error { return r.db.record("close") }
 func (r *verifiedRows) Next(dest []driver.Value) error {
 	if r.db.fail == "next" {
+		if r.db.failure != nil {
+			return r.db.failure
+		}
 		return errors.New("next")
 	}
 	if len(r.db.rows) == 0 {
@@ -138,8 +149,8 @@ func TestExecuteVerifiedRollback(t *testing.T) {
 		db.Close()
 		last := "rollback"
 		if fail == "commit" {
-			last = "commit"
-		} // database/sql consumes the transaction on Commit.
+			last = "ROLLBACK" // A statement: for the driver the transaction ended with COMMIT.
+		}
 		if got != nil || err == nil || err.Error() != fail || d.calls[len(d.calls)-1][0] != last {
 			t.Fatalf("failure %q: %v, %v", fail, d.calls, err)
 		}

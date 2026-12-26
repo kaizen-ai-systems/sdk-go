@@ -51,8 +51,9 @@ func (c *httpClient) doRequest(ctx context.Context, method, path string, body in
 	if body != nil {
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
-		if _, check := body.(*AkumaCheckConfirmedDecodeRequest); check {
-			// HTML escapes can push a valid inline dictionary past Check's 64 KiB limit.
+		switch body.(type) {
+		case *AkumaCheckConfirmedDecodeRequest, *policyReplayBody, *policyReplayBundleBody:
+			// HTML escapes can push a valid body past the size limit of these routes.
 			enc.SetEscapeHTML(false)
 		}
 		if err := enc.Encode(body); err != nil {

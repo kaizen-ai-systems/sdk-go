@@ -1,0 +1,644 @@
+{
+ "reply": {
+  "status": "needs_clarification",
+  "clarification": {
+   "clarificationToken": "kzc_v1.test.test",
+   "question": "Which date should this use?",
+   "options": [
+    {
+     "id": "o1",
+     "label": "public.invoices.issued_at",
+     "ref": {
+      "kind": "time_column",
+      "table": "public.invoices",
+      "column": "issued_at"
+     }
+    },
+    {
+     "id": "o2",
+     "label": "public.invoices.paid_at",
+     "description": "When it was paid",
+     "ref": {
+      "kind": "time_column",
+      "table": "public.invoices",
+      "column": "paid_at"
+     }
+    }
+   ],
+   "expiresAt": "2026-12-24T18:30:00Z",
+   "kind": "tenant_stateless"
+  }
+ },
+ "replies": [
+  {
+   "name": "plain",
+   "valid": true
+  },
+  {
+   "name": "three options",
+   "replace": [
+    "{\"id\":\"o2\"",
+    "{\"id\":\"o3\",\"label\":\"c\",\"ref\":{\"kind\":\"time_column\",\"table\":\"public.invoices\",\"column\":\"due\"}},{\"id\":\"o2\""
+   ],
+   "valid": true
+  },
+  {
+   "name": "a member of a later version",
+   "replace": [
+    "\"kind\":\"tenant_stateless\"",
+    "\"kind\":\"tenant_stateless\",\"later\":{}"
+   ],
+   "valid": true
+  },
+  {
+   "name": "a reference member of a later version",
+   "replace": [
+    "\"column\":\"issued_at\"",
+    "\"column\":\"issued_at\",\"later\":1"
+   ],
+   "valid": true
+  },
+  {
+   "name": "four options",
+   "replace": [
+    "{\"id\":\"o2\"",
+    "{\"id\":\"o3\",\"label\":\"c\",\"ref\":{\"kind\":\"time_column\",\"table\":\"public.invoices\",\"column\":\"due\"}},{\"id\":\"o4\",\"label\":\"d\",\"ref\":{\"kind\":\"time_column\",\"table\":\"public.invoices\",\"column\":\"made\"}},{\"id\":\"o2\""
+   ],
+   "valid": false
+  },
+  {
+   "name": "one option",
+   "replace": [
+    ",{\"id\":\"o2\",\"label\":\"public.invoices.paid_at\",\"description\":\"When it was paid\",\"ref\":{\"kind\":\"time_column\",\"table\":\"public.invoices\",\"column\":\"paid_at\"}}",
+    ""
+   ],
+   "valid": false
+  },
+  {
+   "name": "another kind",
+   "replace": [
+    "tenant_stateless",
+    "llm"
+   ],
+   "valid": false
+  },
+  {
+   "name": "no kind",
+   "replace": [
+    ",\"kind\":\"tenant_stateless\"",
+    ""
+   ],
+   "valid": false
+  },
+  {
+   "name": "a stored token",
+   "replace": [
+    "kzc_v1.test.test",
+    "77777777-7777-4777-8777-000000000001"
+   ],
+   "valid": false
+  },
+  {
+   "name": "a receipt",
+   "replace": [
+    "kzc_v1.test.test",
+    "kzr_v1.test.test"
+   ],
+   "valid": false
+  },
+  {
+   "name": "another version",
+   "replace": [
+    "kzc_v1.test.test",
+    "kzc_v2.test.test"
+   ],
+   "valid": false
+  },
+  {
+   "name": "one part",
+   "replace": [
+    "kzc_v1.test.test",
+    "kzc_v1.test"
+   ],
+   "valid": false
+  },
+  {
+   "name": "three parts",
+   "replace": [
+    "kzc_v1.test.test",
+    "kzc_v1.test.test.test"
+   ],
+   "valid": false
+  },
+  {
+   "name": "an empty part",
+   "replace": [
+    "kzc_v1.test.test",
+    "kzc_v1..test"
+   ],
+   "valid": false
+  },
+  {
+   "name": "white space in the token",
+   "replace": [
+    "kzc_v1.test.test",
+    "kzc_v1.test.test\\n"
+   ],
+   "valid": false
+  },
+  {
+   "name": "no reference",
+   "replace": [
+    ",\"ref\":{\"kind\":\"time_column\",\"table\":\"public.invoices\",\"column\":\"issued_at\"}",
+    ""
+   ],
+   "valid": false
+  },
+  {
+   "name": "null reference",
+   "replace": [
+    "{\"kind\":\"time_column\",\"table\":\"public.invoices\",\"column\":\"issued_at\"}",
+    "null"
+   ],
+   "valid": false
+  },
+  {
+   "name": "text for a reference",
+   "replace": [
+    "{\"kind\":\"time_column\",\"table\":\"public.invoices\",\"column\":\"issued_at\"}",
+    "\"public.invoices.issued_at\""
+   ],
+   "valid": false
+  },
+  {
+   "name": "list for a reference",
+   "replace": [
+    "{\"kind\":\"time_column\",\"table\":\"public.invoices\",\"column\":\"issued_at\"}",
+    "[]"
+   ],
+   "valid": false
+  },
+  {
+   "name": "number for a column",
+   "replace": [
+    "\"column\":\"issued_at\"",
+    "\"column\":7"
+   ],
+   "valid": false
+  },
+  {
+   "name": "text for the schema mark",
+   "replace": [
+    "\"column\":\"issued_at\"",
+    "\"column\":\"issued_at\",\"tenantSchema\":\"true\""
+   ],
+   "valid": false
+  }
+ ],
+ "refs": [
+  {
+   "name": "table",
+   "ref": {
+    "kind": "table",
+    "table": "public.invoices"
+   },
+   "valid": true
+  },
+  {
+   "name": "own table",
+   "ref": {
+    "kind": "table",
+    "table": "invoices",
+    "tenantSchema": true
+   },
+   "valid": true
+  },
+  {
+   "name": "column",
+   "ref": {
+    "kind": "column",
+    "table": "public.invoices",
+    "column": "note"
+   },
+   "valid": true
+  },
+  {
+   "name": "own column",
+   "ref": {
+    "kind": "column",
+    "table": "invoices",
+    "tenantSchema": true,
+    "column": "note"
+   },
+   "valid": true
+  },
+  {
+   "name": "date",
+   "ref": {
+    "kind": "time_column",
+    "table": "public.invoices",
+    "column": "paid_at"
+   },
+   "valid": true
+  },
+  {
+   "name": "measure",
+   "ref": {
+    "kind": "measure",
+    "name": "billed_revenue"
+   },
+   "valid": true
+  },
+  {
+   "name": "63-byte names",
+   "ref": {
+    "kind": "column",
+    "table": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "column": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "valid": true
+  },
+  {
+   "name": "code 0",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "0"
+   },
+   "valid": true
+  },
+  {
+   "name": "code -1",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "-1"
+   },
+   "valid": true
+  },
+  {
+   "name": "code 007",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "007"
+   },
+   "valid": true
+  },
+  {
+   "name": "code in.review",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "in.review"
+   },
+   "valid": true
+  },
+  {
+   "name": "code past due",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "past due"
+   },
+   "valid": true
+  },
+  {
+   "name": "code 64 bytes",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   },
+   "valid": true
+  },
+  {
+   "name": "code 65 bytes",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   },
+   "valid": false
+  },
+  {
+   "name": "code --",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "a--b"
+   },
+   "valid": false
+  },
+  {
+   "name": "code /*",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "a/*b"
+   },
+   "valid": false
+  },
+  {
+   "name": "code quote",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "a'b"
+   },
+   "valid": false
+  },
+  {
+   "name": "code leading space",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": " a"
+   },
+   "valid": false
+  },
+  {
+   "name": "code trailing space",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "a "
+   },
+   "valid": false
+  },
+  {
+   "name": "code line feed",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "a\n"
+   },
+   "valid": false
+  },
+  {
+   "name": "code accent",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status",
+    "code": "é"
+   },
+   "valid": false
+  },
+  {
+   "name": "no kind",
+   "ref": {
+    "table": "public.invoices"
+   },
+   "valid": false
+  },
+  {
+   "name": "unknown kind",
+   "ref": {
+    "kind": "filter",
+    "table": "public.invoices"
+   },
+   "valid": false
+  },
+  {
+   "name": "kind in capitals",
+   "ref": {
+    "kind": "Table",
+    "table": "public.invoices"
+   },
+   "valid": false
+  },
+  {
+   "name": "no table",
+   "ref": {
+    "kind": "table"
+   },
+   "valid": false
+  },
+  {
+   "name": "unqualified table",
+   "ref": {
+    "kind": "table",
+    "table": "invoices"
+   },
+   "valid": false
+  },
+  {
+   "name": "qualified own table",
+   "ref": {
+    "kind": "table",
+    "table": "public.invoices",
+    "tenantSchema": true
+   },
+   "valid": false
+  },
+  {
+   "name": "three-part table",
+   "ref": {
+    "kind": "table",
+    "table": "a.b.c"
+   },
+   "valid": false
+  },
+  {
+   "name": "quoted table",
+   "ref": {
+    "kind": "table",
+    "table": "public.\"x\""
+   },
+   "valid": false
+  },
+  {
+   "name": "line feed after a table",
+   "ref": {
+    "kind": "table",
+    "table": "public.invoices\n"
+   },
+   "valid": false
+  },
+  {
+   "name": "64-byte column",
+   "ref": {
+    "kind": "column",
+    "table": "public.invoices",
+    "column": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "valid": false
+  },
+  {
+   "name": "no column",
+   "ref": {
+    "kind": "column",
+    "table": "public.invoices"
+   },
+   "valid": false
+  },
+  {
+   "name": "column on a table",
+   "ref": {
+    "kind": "table",
+    "table": "public.invoices",
+    "column": "note"
+   },
+   "valid": false
+  },
+  {
+   "name": "code on a column",
+   "ref": {
+    "kind": "column",
+    "table": "public.invoices",
+    "column": "note",
+    "code": "1"
+   },
+   "valid": false
+  },
+  {
+   "name": "no code",
+   "ref": {
+    "kind": "enum_value",
+    "table": "public.invoices",
+    "column": "status"
+   },
+   "valid": false
+  },
+  {
+   "name": "name on a table",
+   "ref": {
+    "kind": "table",
+    "table": "public.invoices",
+    "name": "x"
+   },
+   "valid": false
+  },
+  {
+   "name": "no name",
+   "ref": {
+    "kind": "measure"
+   },
+   "valid": false
+  },
+  {
+   "name": "name in capitals",
+   "ref": {
+    "kind": "measure",
+    "name": "Billed"
+   },
+   "valid": false
+  },
+  {
+   "name": "49-byte name",
+   "ref": {
+    "kind": "measure",
+    "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   },
+   "valid": false
+  },
+  {
+   "name": "table on a measure",
+   "ref": {
+    "kind": "measure",
+    "name": "billed",
+    "table": "public.invoices"
+   },
+   "valid": false
+  },
+  {
+    "name": "zero for a column",
+    "ref": {
+      "kind": "table",
+      "table": "public.invoices",
+      "column": 0
+    },
+    "valid": false
+  },
+  {
+    "name": "zero for tenantSchema",
+    "ref": {
+      "kind": "table",
+      "table": "public.invoices",
+      "tenantSchema": 0
+    },
+    "valid": false
+  },
+  {
+   "name": "own measure",
+   "ref": {
+    "kind": "measure",
+    "name": "billed",
+    "tenantSchema": true
+   },
+   "valid": false
+  }
+ ],
+ "answers": [
+  {
+   "name": "plain",
+   "request": {
+    "dialect": "postgres",
+    "prompt": "Show revenue last quarter",
+    "clarifications": "stateless"
+   },
+   "optionId": "o2",
+   "body": {
+    "dialect": "postgres",
+    "prompt": "Show revenue last quarter",
+    "clarificationReply": {
+     "token": "kzc_v1.test.test",
+     "optionId": "o2"
+    }
+   }
+  },
+  {
+   "name": "everything the caller sent",
+   "request": {
+    "dialect": "postgres",
+    "prompt": "by month",
+    "mode": "sql-only",
+    "maxRows": 7,
+    "execution": {
+     "rowProbe": true
+    },
+    "receipts": "signed",
+    "clarifications": "stateless",
+    "followUp": {
+     "priorQuestion": "Show revenue",
+     "priorSql": "SELECT 1 LIMIT 7",
+     "receipt": "kzr_v1.test.test"
+    }
+   },
+   "optionId": "o1",
+   "body": {
+    "dialect": "postgres",
+    "prompt": "by month",
+    "mode": "sql-only",
+    "maxRows": 7,
+    "execution": {
+     "rowProbe": true
+    },
+    "receipts": "signed",
+    "followUp": {
+     "priorQuestion": "Show revenue",
+     "priorSql": "SELECT 1 LIMIT 7",
+     "receipt": "kzr_v1.test.test"
+    },
+    "clarificationReply": {
+     "token": "kzc_v1.test.test",
+     "optionId": "o1"
+    }
+   }
+  }
+ ]
+}

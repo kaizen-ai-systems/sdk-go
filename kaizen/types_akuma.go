@@ -55,6 +55,76 @@ type AkumaQueryRequest struct {
 	MaxRows      int         `json:"maxRows,omitempty"`
 	SourceID     string      `json:"sourceId,omitempty"`
 	Guardrails   *Guardrails `json:"guardrails,omitempty"`
+	// Execution declares what the code that runs the reply can do. It is for
+	// QueryInteractive with a tenant token. Query does not send it, and the SDK
+	// never sets it.
+	Execution *AkumaQueryExecution `json:"execution,omitempty"`
+	// Receipts asks QueryInteractive for a signed receipt: AkumaReceiptsSigned, or
+	// "" for none. It needs a tenant token.
+	Receipts string `json:"receipts,omitempty"`
+	// Clarifications lets QueryInteractive return two or three choices when the
+	// question could mean different things: AkumaClarificationsStateless, or "" to
+	// never ask. It needs a tenant token and sql-only mode. A clarified answer is
+	// two billed questions.
+	Clarifications string `json:"clarifications,omitempty"`
+	// ClarificationReply is the choice that answers a stateless clarification.
+	// AnswerClarification builds the whole request.
+	ClarificationReply *AkumaClarificationReply `json:"clarificationReply,omitempty"`
+	// FollowUp is the earlier answer that Prompt refers to. FollowUpFrom builds it.
+	FollowUp *AkumaFollowUp `json:"followUp,omitempty"`
+}
+
+// AkumaClarificationReply names one option of a stateless clarification.
+type AkumaClarificationReply struct {
+	Token    string `json:"token"`
+	OptionID string `json:"optionId"`
+}
+
+// AkumaFollowUp is an earlier question, the SQL that answered it and the receipt
+// for both, exactly as they were sent and received. It never carries result rows.
+type AkumaFollowUp struct {
+	PriorQuestion string `json:"priorQuestion"`
+	PriorSQL      string `json:"priorSql"`
+	Receipt       string `json:"receipt"`
+}
+
+// AkumaReceiptsSigned is the one value of AkumaQueryRequest.Receipts.
+const AkumaReceiptsSigned = "signed"
+
+// AkumaVerifyTenantSQLRequest is SQL to prove for the tenant of the client's
+// token. Kaizen does not run it.
+type AkumaVerifyTenantSQLRequest struct {
+	// SQL is one SELECT statement in Dialect.
+	SQL     string     `json:"sql"`
+	Dialect SQLDialect `json:"dialect"`
+	// MaxRows is the row cap, up to the token's ceiling. 0 asks for 1,000.
+	MaxRows int `json:"maxRows,omitempty"`
+	// Execution is sent only when you set it. A token with a time zone needs its
+	// SessionTimezone.
+	Execution *AkumaQueryExecution `json:"execution,omitempty"`
+	// Rebound asks for a new LIMIT, for the MaxRows of this request, in place of
+	// the one that Kai added to SQL.
+	Rebound *AkumaRebound `json:"rebound,omitempty"`
+}
+
+// AkumaRebound proves that Kai wrote the LIMIT of the submitted SQL.
+type AkumaRebound struct {
+	// Receipt is the receipt that came with that SQL. Another LIMIT is part of the
+	// query, and the server answers 409 with the code row_bound_fixed.
+	Receipt string `json:"receipt"`
+}
+
+// AkumaQueryExecution declares what the code that runs the reply can do.
+type AkumaQueryExecution struct {
+	// SessionTimezone says that the SQL will run in the time zone of the tenant
+	// token, as every runner of this SDK runs it. A token with a time zone needs
+	// this, and any other token ignores it. SDK 0.26.0 and older runners refuse
+	// the reply.
+	SessionTimezone bool `json:"sessionTimezone,omitempty"`
+	// RowProbe says that whatever runs the reply returns at most RowBound.Cap
+	// rows and reports whether more exist, as ExecuteVerifiedResult does. SDK
+	// 0.26.0 and older runners refuse the reply.
+	RowProbe bool `json:"rowProbe,omitempty"`
 }
 
 // AkumaQueryResponse is the response from Akuma query.
@@ -83,18 +153,44 @@ const (
 	AkumaInteractiveQueryStatusAbstained AkumaInteractiveQueryStatus = "abstained"
 )
 
+// AkumaCodeJoinFanoutUnproven is the Code of an abstained reply when the source's
+// keys do not show that a join leaves each row of a total once. Present no answer.
+// Code is an open set: treat a value that you do not know in the same way.
+const AkumaCodeJoinFanoutUnproven = "join_fanout_unproven"
+
 // AkumaClarificationOption is one disambiguation choice presented in a
 // needs_clarification response. ID is the stable identifier the caller passes
-// back as OptionID on the consume request.
+// back as OptionID on the consume request. Label is text to display, and can
+// contain names from your schema.
 type AkumaClarificationOption struct {
 	ID          string `json:"id"`
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
+	// Ref is set on every option of a tenant_stateless clarification.
+	Ref *AkumaClarificationRef `json:"ref,omitempty"`
+}
+
+// AkumaClarificationRef is what an option of a stateless clarification stands
+// for. A host can map it to its own display name.
+type AkumaClarificationRef struct {
+	// Kind is table, column, time_column, enum_value or measure.
+	Kind string `json:"kind"`
+	// Table is "schema.table", or the table alone with TenantSchema. A measure has none.
+	Table string `json:"table,omitempty"`
+	// TenantSchema says that Table is in the tenant's own schema, which is not named.
+	TenantSchema bool `json:"tenantSchema,omitempty"`
+	// Column is set on a column, a time_column and an enum_value.
+	Column string `json:"column,omitempty"`
+	// Code is the value of an enum_value.
+	Code string `json:"code,omitempty"`
+	// Name is the name of a measure.
+	Name string `json:"name,omitempty"`
 }
 
 // AkumaClarification is the structured payload returned alongside a
 // needs_clarification status. ClarificationToken is opaque; clients must echo
-// it verbatim on the consume call.
+// it verbatim. Answer Kind AkumaClarificationKindTenantStateless with
+// AnswerClarification and any other kind with ConsumeClarification.
 type AkumaClarification struct {
 	Kind               string                     `json:"kind,omitempty"`
 	MetricCandidates   []AkumaMetricCandidate     `json:"metricCandidates,omitempty"`
@@ -116,31 +212,96 @@ type AkumaTenantPolicyInput struct {
 	SharedReferenceTables  []string `json:"sharedReferenceTables,omitempty"`
 	TenantSchemaPrefix     *string  `json:"tenantSchemaPrefix,omitempty"`
 	SharedReferenceSchemas []string `json:"sharedReferenceSchemas,omitempty"`
+	// TableScopes names the tables whose tenant column is not TenantColumn, by
+	// their names in AllowedTables. Nil leaves the member out: the API then
+	// refuses to replace a policy that has scopes (HTTP 409). Point to an empty,
+	// non-nil map to remove them.
+	TableScopes *map[string]AkumaTableScope `json:"tableScopes,omitempty"`
 }
 
+// AkumaTableScope says how one table shows which tenant a row belongs to. Set
+// exactly one member.
+type AkumaTableScope struct {
+	// TenantColumn is the table's own tenant column.
+	TenantColumn string `json:"tenantColumn,omitempty"`
+	// Via takes the tenant from the row's parent. A server that does not accept via
+	// refuses the policy with the problem table_scope_via_unavailable. One that
+	// accepts no table scopes refuses every table scope with the problem
+	// table_scopes_unavailable.
+	Via *AkumaViaScope `json:"via,omitempty"`
+}
+
+// AkumaViaScope names the parent of a table: Column holds the value of
+// ParentKey, a unique key of Parent.
+type AkumaViaScope struct {
+	Column    string `json:"column"`
+	Parent    string `json:"parent"`
+	ParentKey string `json:"parentKey"`
+}
+
+// AkumaTenantPolicyWarning is something about a policy that its owner should
+// know. Ignore a Code that you do not know. Table and Problem can be empty.
+type AkumaTenantPolicyWarning struct {
+	Table   string `json:"table,omitempty"`
+	Code    string `json:"code"`
+	Problem string `json:"problem,omitempty"`
+}
+
+// AkumaTenantPolicyValidation is the result of a check that stores nothing.
+// Policy can be sent to UpsertTenantPolicy as it is.
+type AkumaTenantPolicyValidation struct {
+	Valid      bool                       `json:"valid"`
+	Policy     AkumaTenantPolicyInput     `json:"policy"`
+	Resolution []AkumaTableResolution     `json:"resolution"`
+	Warnings   []AkumaTenantPolicyWarning `json:"warnings"`
+}
+
+// AkumaTableResolution says how queries on one allowed table are held to one
+// tenant. Kind is "tenant_column" (by Column), "shared" (not at all) or "via" (by
+// Parent and ParentKey). Evidence is what the source's schema establishes.
+type AkumaTableResolution struct {
+	Table     string   `json:"table"`
+	Kind      string   `json:"kind"`
+	Column    string   `json:"column,omitempty"`
+	Parent    string   `json:"parent,omitempty"`
+	ParentKey string   `json:"parentKey,omitempty"`
+	Depth     int      `json:"depth"`
+	Evidence  []string `json:"evidence"`
+}
+
+// AkumaSourceTenantPolicy is a stored policy. Its TableScopes is nil when the
+// policy has none, so sending the embedded input back keeps what was read.
 type AkumaSourceTenantPolicy struct {
 	AkumaTenantPolicyInput
 	SourceID       string `json:"sourceId"`
 	PolicyRevision int64  `json:"policyRevision"`
 	CreatedAt      string `json:"createdAt"`
 	UpdatedAt      string `json:"updatedAt"`
+	// Warnings says why the policy is not in force, and which tables the present
+	// schema no longer supports.
+	Warnings []AkumaTenantPolicyWarning `json:"warnings,omitempty"`
 }
 
-// MarshalJSON preserves required nulls and empty arrays in responses.
-// The embedded input still omits unset fields on PUT.
-func (p AkumaSourceTenantPolicy) MarshalJSON() ([]byte, error) {
-	type plain AkumaSourceTenantPolicy
-	return json.Marshal(struct {
-		plain
-		TenantColumn           *string  `json:"tenantColumn"`
-		TenantValueType        *string  `json:"tenantValueType"`
-		RLSSessionSetting      *string  `json:"rlsSessionSetting"`
-		TenantSchemaPrefix     *string  `json:"tenantSchemaPrefix"`
-		AllowedTables          []string `json:"allowedTables"`
-		SharedReferenceTables  []string `json:"sharedReferenceTables"`
-		SharedReferenceSchemas []string `json:"sharedReferenceSchemas"`
-	}{
-		plain:                  plain(p),
+// akumaStoredPolicy is a stored policy without its MarshalJSON, which every
+// struct that embeds AkumaSourceTenantPolicy would inherit.
+type akumaStoredPolicy AkumaSourceTenantPolicy
+
+// akumaStoredPolicyJSON writes a stored policy with its required nulls and empty
+// arrays.
+type akumaStoredPolicyJSON struct {
+	akumaStoredPolicy
+	TenantColumn           *string  `json:"tenantColumn"`
+	TenantValueType        *string  `json:"tenantValueType"`
+	RLSSessionSetting      *string  `json:"rlsSessionSetting"`
+	TenantSchemaPrefix     *string  `json:"tenantSchemaPrefix"`
+	AllowedTables          []string `json:"allowedTables"`
+	SharedReferenceTables  []string `json:"sharedReferenceTables"`
+	SharedReferenceSchemas []string `json:"sharedReferenceSchemas"`
+}
+
+func (p AkumaSourceTenantPolicy) wire() akumaStoredPolicyJSON {
+	return akumaStoredPolicyJSON{
+		akumaStoredPolicy:      akumaStoredPolicy(p),
 		TenantColumn:           p.TenantColumn,
 		TenantValueType:        p.TenantValueType,
 		RLSSessionSetting:      p.RLSSessionSetting,
@@ -148,7 +309,217 @@ func (p AkumaSourceTenantPolicy) MarshalJSON() ([]byte, error) {
 		AllowedTables:          p.AllowedTables,
 		SharedReferenceTables:  p.SharedReferenceTables,
 		SharedReferenceSchemas: p.SharedReferenceSchemas,
-	})
+	}
+}
+
+// MarshalJSON preserves required nulls and empty arrays in responses.
+// The embedded input still omits unset fields on PUT.
+func (p AkumaSourceTenantPolicy) MarshalJSON() ([]byte, error) {
+	return json.Marshal(p.wire())
+}
+
+// TenantPolicyUpsertOptions makes a write conditional. ExpectedRevision is the
+// PolicyRevision that was read, and 0 means that the source has no policy. Nil
+// replaces whatever is stored.
+type TenantPolicyUpsertOptions struct {
+	ExpectedRevision *int64
+}
+
+// AkumaListTenantPolicyVersionsOptions selects a page. Limit is 1-100, and 50
+// when nil. Before is the NextBefore of the previous page.
+type AkumaListTenantPolicyVersionsOptions struct {
+	Limit  *int
+	Before *int64
+}
+
+// AkumaTenantPolicyVersionList is a page of versions, the newest first and
+// without their policies. NextBefore is nil on the last page.
+type AkumaTenantPolicyVersionList struct {
+	Versions   []AkumaTenantPolicyVersion `json:"versions"`
+	NextBefore *int64                     `json:"nextBefore,omitempty"`
+}
+
+// AkumaTenantPolicyVersion is a policy that was live. Event is "baseline",
+// "saved", "restored", "draft_activated" or "deleted". More can follow.
+type AkumaTenantPolicyVersion struct {
+	PolicyRevision int64  `json:"policyRevision"`
+	Event          string `json:"event"`
+	// Provenance is "trigger", or "migration" for the version that was live when
+	// the history began.
+	Provenance           string `json:"provenance"`
+	RecordedAt           string `json:"recordedAt"`
+	RestoredFromRevision *int64 `json:"restoredFromRevision"`
+	// PolicyDigest names the content. It is nil when Event is "deleted".
+	PolicyDigest      *string                       `json:"policyDigest"`
+	ReportingContract AkumaVersionReportingContract `json:"reportingContract"`
+	Live              bool                          `json:"live"`
+	// Policy is set only by GetTenantPolicyVersion, for every Event but "deleted".
+	Policy *AkumaTenantPolicyInput `json:"policy,omitempty"`
+}
+
+// AkumaVersionReportingContract names the reporting contract that was live beside
+// a version. State is "recorded", "absent" or "not_applicable".
+type AkumaVersionReportingContract struct {
+	State    string  `json:"state"`
+	Revision *int64  `json:"revision"`
+	Hash     *string `json:"hash"`
+}
+
+// AkumaPolicyDiff lists what differs between two policies. From and To are as
+// they were requested.
+type AkumaPolicyDiff struct {
+	From    string              `json:"from"`
+	To      string              `json:"to"`
+	Changes []AkumaPolicyChange `json:"changes"`
+}
+
+// AkumaPolicyChange is one difference. Path is a JSON pointer into the policy.
+// Op is "add" (without From), "remove" (without To) or "replace". A list is a
+// set: a name that joins or leaves it is an add or a remove at the list's path.
+type AkumaPolicyChange struct {
+	Path string          `json:"path"`
+	Op   string          `json:"op"`
+	From json.RawMessage `json:"from,omitempty"`
+	To   json.RawMessage `json:"to,omitempty"`
+}
+
+// AkumaPolicyReview names what somebody reviewed. The write changes nothing and
+// returns HTTP 409 when it would save another policy, leave another contract in
+// place, or judge the policy against another schema.
+type AkumaPolicyReview struct {
+	PolicyDigest string `json:"policyDigest"`
+	// ContractHash is the contract that is live afterwards. Nil means none.
+	ContractHash *string `json:"contractHash"`
+	SchemaDigest string  `json:"schemaDigest"`
+}
+
+// AkumaRestoreTenantPolicyRequest names the live revisions that were read. 0
+// means that there is no policy, or no reporting contract.
+type AkumaRestoreTenantPolicyRequest struct {
+	ExpectedPolicyRevision   int64 `json:"expectedPolicyRevision"`
+	ExpectedContractRevision int64 `json:"expectedContractRevision"`
+	// ClearTableScopes lets a version without table scopes remove those of the
+	// live policy. A version that has scopes returns HTTP 400 with it.
+	ClearTableScopes bool               `json:"clearTableScopes,omitempty"`
+	Reviewed         *AkumaPolicyReview `json:"reviewed,omitempty"`
+}
+
+// AkumaContractIdentity names a stored reporting contract.
+type AkumaContractIdentity struct {
+	Revision int64  `json:"revision"`
+	Hash     string `json:"hash"`
+}
+
+// AkumaRestoredTenantPolicy is the policy that is live after a restore. It has a
+// new PolicyRevision, so every earlier tenant token is invalid. ContractKept is
+// the reporting contract that stays, or nil.
+type AkumaRestoredTenantPolicy struct {
+	AkumaSourceTenantPolicy
+	RestoredFromRevision int64                  `json:"restoredFromRevision"`
+	TokensInvalidated    bool                   `json:"tokensInvalidated"`
+	ContractKept         *AkumaContractIdentity `json:"contractKept"`
+}
+
+// MarshalJSON writes the policy and the members of the restore as one object.
+func (p AkumaRestoredTenantPolicy) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		akumaStoredPolicyJSON
+		Warnings             []AkumaTenantPolicyWarning `json:"warnings"`
+		RestoredFromRevision int64                      `json:"restoredFromRevision"`
+		TokensInvalidated    bool                       `json:"tokensInvalidated"`
+		ContractKept         *AkumaContractIdentity     `json:"contractKept"`
+	}{p.AkumaSourceTenantPolicy.wire(), p.Warnings, p.RestoredFromRevision, p.TokensInvalidated, p.ContractKept})
+}
+
+// AkumaTenantPolicyDraftInput is a proposed policy. The API stores one that breaks
+// the rules of a policy, and says so in the draft's Problems.
+type AkumaTenantPolicyDraftInput struct {
+	// Policy with a nil TableScopes is not the same as one with an empty map. Only
+	// the empty map removes the scopes of the live policy.
+	Policy AkumaTenantPolicyInput `json:"policy"`
+	// ReportingContract is nil to keep the live contract.
+	ReportingContract *AkumaDraftReportingContractInput `json:"reportingContract,omitempty"`
+	// ExpectedDraftID and ExpectedDraftVersion are those of the draft that was
+	// read. Version 0 means that there was none. Nil replaces whatever is stored.
+	ExpectedDraftID      *string `json:"expectedDraftId,omitempty"`
+	ExpectedDraftVersion *int64  `json:"expectedDraftVersion,omitempty"`
+}
+
+// AkumaDraftReportingContractInput says what the activation does with the
+// reporting contract. Disposition is "keep", "replace" or "remove". Set Contract
+// with "replace" only.
+type AkumaDraftReportingContractInput struct {
+	Disposition string                  `json:"disposition"`
+	Contract    *AkumaReportingContract `json:"contract,omitempty"`
+}
+
+// AkumaTenantPolicyDraft is the draft of a source. It is never in force: only
+// ActivateTenantPolicyDraft makes it the policy.
+type AkumaTenantPolicyDraft struct {
+	DraftID      string `json:"draftId"`
+	DraftVersion int64  `json:"draftVersion"`
+	// DraftDigest names what would be activated.
+	DraftDigest string `json:"draftDigest"`
+	// BasePolicyRevision and BaseContractRevision were live when the draft was
+	// saved. Nil means none.
+	BasePolicyRevision   *int64                      `json:"basePolicyRevision"`
+	BaseContractRevision *int64                      `json:"baseContractRevision"`
+	Policy               AkumaTenantPolicyInput      `json:"policy"`
+	ReportingContract    AkumaDraftReportingContract `json:"reportingContract"`
+	// Valid says whether the policy and the contract fit the source as it is now,
+	// and Problems why not. A server that does not accept table scopes, or changes
+	// to a contract, refuses to activate a valid draft that needs them.
+	Valid     bool                       `json:"valid"`
+	Problems  []AkumaPolicyProblem       `json:"problems"`
+	Warnings  []AkumaTenantPolicyWarning `json:"warnings"`
+	UpdatedAt string                     `json:"updatedAt"`
+}
+
+// AkumaDraftReportingContract is the reporting contract of a draft. Contract, in
+// its normal form, and ContractHash are set with "replace" only.
+type AkumaDraftReportingContract struct {
+	Disposition  string                          `json:"disposition"`
+	Contract     *AkumaReportingContract         `json:"contract,omitempty"`
+	ContractHash string                          `json:"contractHash,omitempty"`
+	Warnings     []AkumaReportingContractProblem `json:"warnings"`
+}
+
+// AkumaPolicyProblem is a reason to refuse a policy. Path is a JSON pointer into
+// the request that saved it. Handle a Code that you do not know as a refusal
+// without a known reason.
+type AkumaPolicyProblem struct {
+	Path   string `json:"path"`
+	Code   string `json:"code"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// AkumaActivateTenantPolicyDraftRequest names the draft and the live revisions
+// that were read. 0 means that there is no policy, or no reporting contract.
+type AkumaActivateTenantPolicyDraftRequest struct {
+	DraftID                  string             `json:"draftId"`
+	DraftDigest              string             `json:"draftDigest"`
+	ExpectedPolicyRevision   int64              `json:"expectedPolicyRevision"`
+	ExpectedContractRevision int64              `json:"expectedContractRevision"`
+	Reviewed                 *AkumaPolicyReview `json:"reviewed,omitempty"`
+}
+
+// AkumaActivatedTenantPolicy is the policy that is live after an activation. It
+// has a new PolicyRevision, so every earlier tenant token is invalid.
+// ReportingContract is the contract that is live now, or nil.
+type AkumaActivatedTenantPolicy struct {
+	AkumaSourceTenantPolicy
+	TokensInvalidated bool                   `json:"tokensInvalidated"`
+	ReportingContract *AkumaContractIdentity `json:"reportingContract"`
+}
+
+// MarshalJSON writes the policy and the members of the activation as one object.
+func (p AkumaActivatedTenantPolicy) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		akumaStoredPolicyJSON
+		Warnings          []AkumaTenantPolicyWarning `json:"warnings"`
+		TokensInvalidated bool                       `json:"tokensInvalidated"`
+		ReportingContract *AkumaContractIdentity     `json:"reportingContract"`
+	}{p.AkumaSourceTenantPolicy.wire(), p.Warnings, p.TokensInvalidated, p.ReportingContract})
 }
 
 // AkumaTenantTokenRequest binds exactly one of TenantValue or TenantSchema.
@@ -156,6 +527,16 @@ type AkumaTenantTokenRequest struct {
 	TenantValue  *string `json:"tenantValue,omitempty"`
 	TenantSchema *string `json:"tenantSchema,omitempty"`
 	TTLSeconds   *int    `json:"ttlSeconds,omitempty"`
+	// Timezone is a canonical IANA name, such as America/Chicago or UTC. Days and
+	// "today" in the tenant's answers are then those of that zone. PostgreSQL
+	// sources only.
+	Timezone *string `json:"timezone,omitempty"`
+	// AllowSQLVerify lets the token call VerifyTenantSQL.
+	AllowSQLVerify bool `json:"allowSqlVerify,omitempty"`
+	// ExportMaxRows, from 1,001 to 100,000, lets a request that sets
+	// Execution.RowProbe ask for up to that many rows. ExecuteVerifiedStream runs
+	// the reply. 0 leaves the token's ceiling at 1,000 rows.
+	ExportMaxRows int `json:"exportMaxRows,omitempty"`
 }
 
 type AkumaTenantTokenResponse struct {
@@ -164,6 +545,10 @@ type AkumaTenantTokenResponse struct {
 	PolicyRevision int64  `json:"policyRevision"`
 	Mode           string `json:"mode"`
 	SourceID       string `json:"sourceId"`
+	Timezone       string `json:"timezone,omitempty"`
+	// ExportMaxRows is the requested ExportMaxRows. The server can lower the
+	// ceiling or turn export off later, for this token too.
+	ExportMaxRows int `json:"exportMaxRows,omitempty"`
 }
 
 // AkumaListUnansweredQuestionsRequest leaves nil filters at their server defaults.
@@ -200,6 +585,169 @@ type AkumaTenantScopeReceipt struct {
 	Checker               string `json:"checker"`
 }
 
+// AkumaRowBound is the outermost row limit of the SQL in a completed tenant reply.
+type AkumaRowBound struct {
+	// Cap is the most rows a runner may return.
+	Cap int `json:"cap"`
+	// SQLLimit is the LIMIT in Result.SQL. It is Cap + 1 exactly when Probe is true.
+	SQLLimit int `json:"sqlLimit"`
+	// Source is who wrote the limit: "injected" by Kai, "query" for the generated
+	// query itself, or "saved" for submitted SQL.
+	Source string `json:"source"`
+	// Probe says that Kai asked for one row past the cap, which shows whether
+	// more rows exist.
+	Probe bool `json:"probe"`
+	// ProbeRequested says that the request set Execution.RowProbe.
+	ProbeRequested bool   `json:"probeRequested"`
+	Offset         *int64 `json:"offset,omitempty"`
+	// Rebound says that Kai replaced its own earlier limit, because the request
+	// set AkumaVerifyTenantSQLRequest.Rebound.
+	Rebound bool `json:"rebound,omitempty"`
+}
+
+// AkumaScopeSummary describes what the SQL of a completed tenant reply reads and
+// how it is limited. The server derives it from the proven SQL, never from a
+// model. Text renders the other members in English. It holds table and column
+// names of the source, so show it as plain text and never as HTML or a prompt.
+type AkumaScopeSummary struct {
+	Version int `json:"version"`
+	// Detail is "full", "partial" or "minimal". Treat another value as "minimal".
+	Detail string `json:"detail"`
+	// Complete says that Detail is "full": nothing was left out.
+	Complete  bool                       `json:"complete"`
+	Text      string                     `json:"text"`
+	Reads     []AkumaScopeSummaryRead    `json:"reads"`
+	Tenant    AkumaScopeSummaryTenant    `json:"tenant"`
+	Structure AkumaScopeSummaryStructure `json:"structure"`
+	Filters   []AkumaScopeSummaryFilter  `json:"filters"`
+	// Unlisted counts the conditions that Filters does not describe.
+	Unlisted AkumaScopeSummaryUnlisted `json:"unlisted"`
+	Grouping []AkumaScopeSummaryGroup  `json:"grouping"`
+	Units    []AkumaScopeSummaryUnit   `json:"units"`
+	Sort     []AkumaScopeSummarySort   `json:"sort"`
+	Limit    AkumaScopeSummaryLimit    `json:"limit"`
+	// Timezone is that of the tenant token, if it has one.
+	Timezone string `json:"timezone,omitempty"`
+}
+
+// AkumaScopeSummaryTable names a table. A table in the tenant's own schema has
+// TenantSchema set and no schema in Table.
+type AkumaScopeSummaryTable struct {
+	Table        string `json:"table,omitempty"`
+	TenantSchema bool   `json:"tenantSchema,omitempty"`
+}
+
+type AkumaScopeSummaryRead struct {
+	AkumaScopeSummaryTable
+	Role      string `json:"role"`
+	Instances int    `json:"instances"`
+}
+
+type AkumaScopeSummaryTenant struct {
+	State string `json:"state"` // "all_scoped", "mixed" or "shared_only"
+	RLS   bool   `json:"rls"`
+}
+
+type AkumaScopeSummaryStructure struct {
+	Blocks         int                      `json:"blocks"` // 0 when unknown
+	SetOperation   *string                  `json:"setOperation"`
+	Branches       int                      `json:"branches"`
+	OuterJoins     int                      `json:"outerJoins"`
+	CrossJoins     int                      `json:"crossJoins"` // joins without a join condition
+	RepeatedTables []AkumaScopeSummaryTable `json:"repeatedTables"`
+}
+
+// AkumaScopeSummaryFilter is a condition on every returned row. Kind says which
+// of the other members it has: "comparison", "period", "required" (a filter that
+// the reporting contract requires) or "enum" (codes that it declares).
+type AkumaScopeSummaryFilter struct {
+	Kind      string `json:"kind"`
+	AppliesTo string `json:"appliesTo"`
+	AkumaScopeSummaryTable
+	Column   string                     `json:"column"`
+	Operator string                     `json:"operator,omitempty"`
+	Values   []AkumaScopeSummaryLiteral `json:"values,omitempty"`
+	Period   *AkumaScopeSummaryPeriod   `json:"period,omitempty"`
+	// A required filter has a Test, which is "is_null", or the Expression of the
+	// contract.
+	Test       string `json:"test,omitempty"`
+	Expression string `json:"expression,omitempty"`
+	// Polarity of an enum filter is "include" or "exclude". ExcludesEmpty says that
+	// an exclusion can also leave out rows where Column is NULL.
+	Polarity      string `json:"polarity,omitempty"`
+	ExcludesEmpty bool   `json:"excludesEmpty,omitempty"`
+}
+
+// AkumaScopeSummaryLiteral is a value of the SQL, or a code that the reporting
+// contract declares. A code has Code and Label only. A value has no Literal when
+// it is too long or could repeat the tenant.
+type AkumaScopeSummaryLiteral struct {
+	Type       string  `json:"type"`
+	Literal    *string `json:"literal"`
+	Suppressed bool    `json:"suppressed,omitempty"`
+	Code       string  `json:"code,omitempty"`
+	Label      string  `json:"label,omitempty"`
+}
+
+// MarshalJSON writes a code as the server does, without the members of a value.
+func (l AkumaScopeSummaryLiteral) MarshalJSON() ([]byte, error) {
+	if l.Label != "" {
+		return json.Marshal(map[string]string{"code": l.Code, "label": l.Label})
+	}
+	type plain AkumaScopeSummaryLiteral
+	return json.Marshal(plain(l))
+}
+
+// AkumaScopeSummaryPeriod is a range relative to the time the SQL runs.
+type AkumaScopeSummaryPeriod struct {
+	Name     string `json:"name"`
+	Count    int64  `json:"count"`
+	Unit     string `json:"unit"`
+	AndLater bool   `json:"andLater"`
+}
+
+type AkumaScopeSummaryUnlisted struct {
+	Conditions int      `json:"conditions"`
+	Kinds      []string `json:"kinds"`
+}
+
+type AkumaScopeSummaryGroup struct {
+	AkumaScopeSummaryTable
+	Column     string `json:"column,omitempty"`
+	Bucket     string `json:"bucket,omitempty"`
+	Calculated bool   `json:"calculated,omitempty"`
+}
+
+// AkumaScopeSummaryUnit is an output column in minor units, by its 1-based
+// position. CurrencyPosition is the output with the currency of each row, and
+// Currency the one currency of every row. At most one of the two is set.
+type AkumaScopeSummaryUnit struct {
+	Position int    `json:"position"`
+	Unit     string `json:"unit"`
+	// Aggregate is "none", "sum", "avg", "min", "max" or "other".
+	Aggregate        string `json:"aggregate"`
+	CurrencyPosition int    `json:"currencyPosition,omitempty"`
+	Currency         string `json:"currency,omitempty"`
+}
+
+type AkumaScopeSummarySort struct {
+	Position int `json:"position,omitempty"` // the 1-based output, when the key is one
+	AkumaScopeSummaryTable
+	Column     string `json:"column,omitempty"`
+	Calculated bool   `json:"calculated,omitempty"`
+	// Type is "number", "date", "boolean" or "text", or "" when unknown.
+	Type      string `json:"type,omitempty"`
+	Direction string `json:"direction"`
+}
+
+type AkumaScopeSummaryLimit struct {
+	Rows     int64  `json:"rows"`
+	SQLLimit int64  `json:"sqlLimit"`
+	Source   string `json:"source"`
+	Probe    bool   `json:"probe"`
+	Offset   int64  `json:"offset"`
+}
+
 // AkumaInteractiveQueryResponse is the response from the interactive Akuma
 // query protocol. Either Result (completed/rejected) or Clarification
 // (needs_clarification) is set; future statuses pass through RawResponse only.
@@ -218,23 +766,170 @@ type AkumaInteractiveQueryResponse struct {
 	ConfirmedSemantics []AkumaConfirmedSemantic    `json:"confirmedSemantics,omitempty"`
 	DriftedSemantics   []AkumaConfirmedDecodeDrift `json:"driftedSemantics,omitempty"`
 	RawResponse        map[string]json.RawMessage  `json:"-"`
+	// Reporting is set on a completed tenant answer whose source has a reporting
+	// contract or whose token has a time zone. ColumnMetadata, possibly empty, is
+	// set only with a contract.
+	Reporting      *AkumaReportingReceipt  `json:"reporting,omitempty"`
+	ColumnMetadata AkumaColumnMetadataList `json:"columnMetadata,omitempty"`
+	RowBound       *AkumaRowBound          `json:"rowBound,omitempty"` // set with TenantScope, unless the reply predates it
+	// ScopeSummary is on completed tenant replies.
+	ScopeSummary *AkumaScopeSummary `json:"scopeSummary,omitempty"`
+	// Receipt is set when the request asked for it. Keep it on your server with
+	// the reply. It is opaque, and only Kaizen can check its signature.
+	Receipt string `json:"receipt,omitempty"`
 }
 
-// MarshalJSON keeps a present-but-empty confirmed-decode array as [] so a
-// re-encoded enabled response is not mistaken for a flag-off one; a nil
-// array stays omitted.
+// AkumaReportingReceipt reports that every rule of the source's reporting
+// contract that applies to the SQL holds, and that the SQL is fit to run in
+// Timezone. It is no proof that the SQL answers the question. ContractRevision
+// and ContractHash are zero without a contract, and Timezone is empty without a
+// time zone. A receipt has at least one of the two.
+type AkumaReportingReceipt struct {
+	Verified         bool                `json:"verified"`
+	Checker          string              `json:"checker"`
+	ContractRevision int64               `json:"contractRevision,omitempty"`
+	ContractHash     string              `json:"contractHash,omitempty"`
+	Rules            AkumaReportingRules `json:"rules"`
+	Timezone         string              `json:"timezone,omitempty"`
+}
+
+// AkumaReportingRules counts the rules that applied to the SQL. Measures names
+// those that a result column calculates.
+type AkumaReportingRules struct {
+	RequiredFilters int      `json:"requiredFilters"`
+	EnumColumns     int      `json:"enumColumns"`
+	UnitColumns     int      `json:"unitColumns"`
+	Measures        []string `json:"measures"`
+}
+
+// AkumaColumnMetadataList is a []AkumaColumnMetadata, and assignable from one.
+type AkumaColumnMetadataList []AkumaColumnMetadata
+
+// AkumaColumnMetadata is what the reporting contract says about one result
+// column. Match it by Index: Name can be empty. A column without an entry is
+// unknown, which does not mean that it has no unit or codes.
+type AkumaColumnMetadata struct {
+	Index     int              `json:"index"`
+	Name      string           `json:"name"`
+	Table     string           `json:"table,omitempty"`
+	Column    string           `json:"column,omitempty"`
+	Enum      *AkumaColumnEnum `json:"enum,omitempty"`
+	Aggregate string           `json:"aggregate,omitempty"`
+	Measure   string           `json:"measure,omitempty"`
+	Unit      *AkumaColumnUnit `json:"unit,omitempty"`
+}
+
+// AkumaColumnEnum holds the label of each stored code. An integer code is a
+// decimal string.
+type AkumaColumnEnum struct {
+	Type   string            `json:"type"`
+	Values map[string]string `json:"values"`
+}
+
+// AkumaColumnUnit describes an amount in minor units. Divide by 10 to the power
+// of Scale for the major unit. Currency is the one currency of every row, and
+// CurrencyOutput the result column that holds the currency of each row.
+type AkumaColumnUnit struct {
+	Unit           string `json:"unit"`
+	Scale          int    `json:"scale"`
+	CurrencyColumn string `json:"currencyColumn,omitempty"`
+	Currency       string `json:"currency,omitempty"`
+	CurrencyOutput string `json:"currencyOutput,omitempty"`
+}
+
+// AkumaReportingContract is an owner's rules for the SQL of tenant answers.
+// Tables are keyed by schema (the database on MySQL and MariaDB) and then name.
+type AkumaReportingContract struct {
+	Version  int                                               `json:"version"`
+	Tables   map[string]map[string]AkumaReportingContractTable `json:"tables"`
+	Measures map[string]AkumaReportingContractMeasure          `json:"measures,omitempty"`
+}
+
+// AkumaReportingContractTable lists conditions that every query on the table
+// must apply, and what some of its columns hold.
+type AkumaReportingContractTable struct {
+	RequiredFilters []string                                `json:"requiredFilters,omitempty"`
+	Columns         map[string]AkumaReportingContractColumn `json:"columns,omitempty"`
+}
+
+// AkumaReportingContractColumn sets at least one member.
+type AkumaReportingContractColumn struct {
+	Enum      *AkumaColumnEnum            `json:"enum,omitempty"`
+	Unit      *AkumaReportingContractUnit `json:"unit,omitempty"`
+	Timestamp string                      `json:"timestamp,omitempty"`
+}
+
+// AkumaReportingContractUnit sets CurrencyColumn, Currency or neither.
+type AkumaReportingContractUnit struct {
+	Unit           string `json:"unit"`
+	Scale          int    `json:"scale"`
+	CurrencyColumn string `json:"currencyColumn,omitempty"`
+	Currency       string `json:"currency,omitempty"`
+}
+
+// AkumaReportingContractMeasure is a named aggregate over one table.
+type AkumaReportingContractMeasure struct {
+	Table       string `json:"table"`
+	Expression  string `json:"expression"`
+	Unit        string `json:"unit,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// AkumaReportingContractProblem is a problem or a warning. Path is a JSON
+// pointer into the contract.
+type AkumaReportingContractProblem struct {
+	Path string `json:"path"`
+	Code string `json:"code"`
+}
+
+// AkumaSourceReportingContract is a stored contract in its normal form, which
+// can differ from the upload. Unchanged is set only by SetReportingContract.
+type AkumaSourceReportingContract struct {
+	SourceID         string                          `json:"sourceId"`
+	Dialect          string                          `json:"dialect"`
+	FormatVersion    int                             `json:"formatVersion"`
+	ContractRevision int64                           `json:"contractRevision"`
+	ContractHash     string                          `json:"contractHash"`
+	Contract         AkumaReportingContract          `json:"contract"`
+	Warnings         []AkumaReportingContractProblem `json:"warnings"`
+	CreatedAt        string                          `json:"createdAt"`
+	UpdatedAt        string                          `json:"updatedAt"`
+	Unchanged        *bool                           `json:"unchanged,omitempty"`
+}
+
+// AkumaSetReportingContractOptions makes a write conditional. ExpectedRevision
+// is the revision that was read, and 0 means that none is stored.
+type AkumaSetReportingContractOptions struct {
+	ExpectedRevision *int64
+}
+
+// AkumaReportingContractValidation is the result of a check that stores nothing.
+type AkumaReportingContractValidation struct {
+	Valid        bool                            `json:"valid"`
+	ContractHash string                          `json:"contractHash"`
+	Contract     AkumaReportingContract          `json:"contract"`
+	Warnings     []AkumaReportingContractProblem `json:"warnings"`
+}
+
+// MarshalJSON keeps a present-but-empty confirmed-decode or column metadata
+// array as [] so a re-encoded enabled response is not mistaken for a flag-off
+// one; a nil array stays omitted.
 func (r AkumaInteractiveQueryResponse) MarshalJSON() ([]byte, error) {
 	type plain AkumaInteractiveQueryResponse
 	out := struct {
 		plain
 		ConfirmedSemantics *[]AkumaConfirmedSemantic    `json:"confirmedSemantics,omitempty"`
 		DriftedSemantics   *[]AkumaConfirmedDecodeDrift `json:"driftedSemantics,omitempty"`
+		ColumnMetadata     *AkumaColumnMetadataList     `json:"columnMetadata,omitempty"`
 	}{plain: plain(r)}
 	if r.ConfirmedSemantics != nil {
 		out.ConfirmedSemantics = &r.ConfirmedSemantics
 	}
 	if r.DriftedSemantics != nil {
 		out.DriftedSemantics = &r.DriftedSemantics
+	}
+	if r.ColumnMetadata != nil {
+		out.ColumnMetadata = &r.ColumnMetadata
 	}
 	return json.Marshal(out)
 }
@@ -338,6 +1033,8 @@ type AkumaInteractiveConsumeRequest struct {
 	ClarificationToken string `json:"clarificationToken"`
 	OptionID           string `json:"optionId"`
 	IdempotencyKey     string `json:"-"`
+	// Execution repeats the declaration of the query: the API needs it here too.
+	Execution *AkumaQueryExecution `json:"execution,omitempty"`
 }
 
 // AkumaExplainResponse is the response from Akuma explain.
@@ -353,6 +1050,21 @@ type AkumaColumn struct {
 	Nullable    bool     `json:"nullable,omitempty"`
 	Description string   `json:"description,omitempty"`
 	Examples    []string `json:"examples,omitempty"`
+	// Facts is what the database's catalog says about the column. Nil means
+	// unknown. Reporting contracts and table scopes use Facts and never read
+	// Nullable.
+	Facts *AkumaColumnFacts `json:"facts,omitempty"`
+}
+
+// AkumaColumnFacts are facts about a column. TypeKind is "base", "domain" or
+// "other". CollationDeterministic applies to PostgreSQL only, and Unsigned to
+// integer columns of MySQL and MariaDB. Unsigned needs AkumaSchemaRequest.KeyEvidence.
+type AkumaColumnFacts struct {
+	NotNull                bool   `json:"notNull"`
+	TypeKind               string `json:"typeKind"`
+	Collation              string `json:"collation,omitempty"`
+	CollationDeterministic *bool  `json:"collationDeterministic,omitempty"`
+	Unsigned               *bool  `json:"unsigned,omitempty"`
 }
 
 // AkumaForeignKey is a schema foreign key definition for Akuma context.
@@ -369,6 +1081,30 @@ type AkumaTable struct {
 	Columns     []AkumaColumn     `json:"columns"`
 	PrimaryKey  []string          `json:"primaryKey,omitempty"`
 	ForeignKeys []AkumaForeignKey `json:"foreignKeys,omitempty"`
+	// UniqueKeys lists the unique keys beside PrimaryKey that the database
+	// enforces for every row, each in key order. It needs KeyEvidence.
+	UniqueKeys [][]string `json:"uniqueKeys,omitempty"`
+	// Facts says whether the table's rows can be read through another table. Nil
+	// means unknown, and a policy with TableScopes then refuses the table. It
+	// needs KeyEvidence.
+	Facts *AkumaTableFacts `json:"facts,omitempty"`
+}
+
+// AkumaTableFacts are facts about the rows of a table. State the first four
+// members, also when a list is empty: a nil one is sent as null, and the API
+// refuses it instead of taking it for "none". On MySQL and MariaDB they are
+// always [], false, [] and true.
+type AkumaTableFacts struct {
+	// Ancestors are the tables that this one inherits from or is a partition of,
+	// and PartitionDescendants the partitions below it, at any depth.
+	Ancestors            []string `json:"ancestors"`
+	OrdinaryChildren     *bool    `json:"ordinaryChildren"`
+	PartitionDescendants []string `json:"partitionDescendants"`
+	// PartitionDescendantsComplete is false when a partition is missing from
+	// PartitionDescendants.
+	PartitionDescendantsComplete *bool `json:"partitionDescendantsComplete"`
+	// KeyGaps can hold "primary_key_semantics" and "column_grants".
+	KeyGaps []string `json:"keyGaps,omitempty"`
 }
 
 // AkumaSchemaRequest persists a manual schema source.
@@ -378,6 +1114,9 @@ type AkumaSchemaRequest struct {
 	Dialect  SQLDialect   `json:"dialect"`
 	Version  string       `json:"version,omitempty"`
 	Tables   []AkumaTable `json:"tables"`
+	// KeyEvidence is the version of the rules for AkumaTable.UniqueKeys,
+	// AkumaTable.Facts and AkumaColumnFacts.Unsigned. Set it to 1 with any of them.
+	KeyEvidence int `json:"keyEvidence,omitempty"`
 }
 
 // AkumaCreateSourceRequest creates a live source.
@@ -428,6 +1167,9 @@ type AkumaSourceMutationResponse struct {
 	SourceID       string       `json:"sourceId,omitempty"`
 	Source         *AkumaSource `json:"source,omitempty"`
 	Tables         int          `json:"tables,omitempty"`
+	// PolicyWarnings names the tables of the source's tenant policy that an
+	// uploaded schema no longer supports.
+	PolicyWarnings []AkumaTenantPolicyWarning `json:"policyWarnings,omitempty"`
 }
 
 // AkumaSchemaResponse aliases the manual schema mutation response.
