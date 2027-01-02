@@ -575,6 +575,65 @@ type AkumaUnansweredQuestionsResponse struct {
 	Questions       []AkumaUnansweredQuestion `json:"questions"`
 }
 
+// AkumaListSuggestionsRequest leaves a nil Days at the server default.
+type AkumaListSuggestionsRequest struct {
+	// Days is how many UTC days to count, today included, from 1 to 30.
+	Days *int `json:"days,omitempty"`
+}
+
+// AkumaSuggestion counts tenant queries that were refused on a table or a column, or
+// answers that filtered on a code column without declared meanings. Reason, Action and
+// Detail are open strings: handle a value you do not know as one without advice.
+type AkumaSuggestion struct {
+	Reason string `json:"reason"`
+	Schema string `json:"schema"`
+	Table  string `json:"table"`
+	// Column is empty when the count is about the table.
+	Column      string `json:"column"`
+	Events      int64  `json:"events"`
+	LastSeenDay string `json:"lastSeenDay"`
+	Action      string `json:"action"`
+	Detail      string `json:"detail"`
+}
+
+// AkumaReasonTotal counts the refused and withheld tenant queries of one reason.
+type AkumaReasonTotal struct {
+	Reason string `json:"reason"`
+	Events int64  `json:"events"`
+}
+
+type AkumaSuggestionsResponse struct {
+	SourceID string `json:"sourceId"`
+	Days     int    `json:"days"`
+	// Since is the first UTC day that is counted.
+	Since string `json:"since"`
+	// SubjectsSuppressed is true under a schema_per_tenant policy, where a schema name
+	// can name a tenant. Signals is then empty.
+	SubjectsSuppressed bool               `json:"subjectsSuppressed"`
+	Signals            []AkumaSuggestion  `json:"signals"`
+	ReasonTotals       []AkumaReasonTotal `json:"reasonTotals"`
+	// Truncated is true when more signals exist than the API returns.
+	Truncated bool `json:"truncated"`
+}
+
+// AkumaInventoryTable names one stored table.
+type AkumaInventoryTable struct {
+	Name string `json:"name"`
+	// ServedAs is the schema.table under which a tenant query finds the table, and
+	// empty when tenant queries skip it.
+	ServedAs string   `json:"servedAs,omitempty"`
+	Columns  []string `json:"columns"`
+}
+
+// AkumaSchemaInventory holds the names in the schema that tenant queries are checked
+// against. SchemaRevision is 0 while the source has no schema.
+type AkumaSchemaInventory struct {
+	SourceID       string                `json:"sourceId"`
+	Dialect        SQLDialect            `json:"dialect"`
+	SchemaRevision int64                 `json:"schemaRevision"`
+	Tables         []AkumaInventoryTable `json:"tables"`
+}
+
 // AkumaTenantScopeReceipt reports a completed query's value-free isolation proof.
 type AkumaTenantScopeReceipt struct {
 	Mode                  string `json:"mode"`
@@ -1117,6 +1176,15 @@ type AkumaSchemaRequest struct {
 	// KeyEvidence is the version of the rules for AkumaTable.UniqueKeys,
 	// AkumaTable.Facts and AkumaColumnFacts.Unsigned. Set it to 1 with any of them.
 	KeyEvidence int `json:"keyEvidence,omitempty"`
+	// ExpectedTenantPolicyRevision, only with SourceID, is the live PolicyRevision you
+	// read, and 0 when the source has no policy. When another one is live, the API
+	// returns HTTP 409 with the code tenant_policy_conflict and writes nothing. Nil
+	// sends nothing, and the upload is then not guarded.
+	ExpectedTenantPolicyRevision *int64 `json:"expectedTenantPolicyRevision,omitempty"`
+	// TenantPolicy, only with ExpectedTenantPolicyRevision, is put in force together
+	// with this schema, in one commit. It cannot have TableScopes. Earlier tenant
+	// tokens stop working.
+	TenantPolicy *AkumaTenantPolicyInput `json:"tenantPolicy,omitempty"`
 }
 
 // AkumaCreateSourceRequest creates a live source.
@@ -1168,8 +1236,13 @@ type AkumaSourceMutationResponse struct {
 	Source         *AkumaSource `json:"source,omitempty"`
 	Tables         int          `json:"tables,omitempty"`
 	// PolicyWarnings names the tables of the source's tenant policy that an
-	// uploaded schema no longer supports.
+	// uploaded schema no longer supports. After an upload with a TenantPolicy it has
+	// the warnings of that policy save too.
 	PolicyWarnings []AkumaTenantPolicyWarning `json:"policyWarnings,omitempty"`
+	// TenantPolicyRevision is the live PolicyRevision after an upload that sent
+	// ExpectedTenantPolicyRevision, and 0 when the source has no policy. Nil after any
+	// other request.
+	TenantPolicyRevision *int64 `json:"tenantPolicyRevision,omitempty"`
 }
 
 // AkumaSchemaResponse aliases the manual schema mutation response.

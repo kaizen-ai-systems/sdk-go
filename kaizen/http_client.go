@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,9 +15,10 @@ import (
 )
 
 type httpClient struct {
-	mu         sync.RWMutex
+	mu         sync.Mutex // guards baseURL, apiKey and tokens. Nobody does I/O under it.
 	baseURL    string
 	apiKey     string
+	tokens     tokenCache // of the tenant handles
 	httpClient *http.Client
 }
 
@@ -24,10 +26,52 @@ func newHTTPClient(baseURL, apiKey string, timeout time.Duration) *httpClient {
 	return &httpClient{
 		baseURL: baseURL,
 		apiKey:  apiKey,
+		tokens:  newTokenCache(),
 		httpClient: &http.Client{
-			Timeout: timeout,
+			Timeout:   timeout,
+			Transport: sdkTransport{},
 		},
 	}
+}
+
+// sdkTransport refuses every redirect, for every call of the SDK, before
+// http.Client reads the Location header. A hook of http.Client comes too late: for
+// a Location that it cannot parse, the client returns an error with its text.
+//
+// It sends through http.DefaultTransport and looks that up for each request, so a
+// process that replaces the default transport sees every request of the SDK.
+type sdkTransport struct {
+	next http.RoundTripper // nil is http.DefaultTransport. Set by tests.
+}
+
+func (t sdkTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	next := t.next
+	if next == nil {
+		next = http.DefaultTransport
+	}
+	resp, err := next.RoundTrip(req)
+	if err != nil || resp.StatusCode < 300 || resp.StatusCode > 399 {
+		return resp, err
+	}
+	if resp.Body != nil {
+		_ = resp.Body.Close() // unread
+	}
+	return nil, &redirectError{status: resp.StatusCode}
+}
+
+// redirectError says that the API answered with a redirect. It holds the status
+// and nothing else of the response.
+type redirectError struct{ status int }
+
+func (e *redirectError) Error() string {
+	return "The API answered with a redirect, and this SDK follows none."
+}
+
+// refusedRedirect returns the redirectError in an error of http.Client, or nil.
+func refusedRedirect(err error) *redirectError {
+	var refused *redirectError
+	errors.As(err, &refused)
+	return refused
 }
 
 func (c *httpClient) request(ctx context.Context, method, path string, body interface{}) ([]byte, error) {
@@ -85,6 +129,9 @@ func (c *httpClient) doRequest(ctx context.Context, method, path string, body in
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if refused := refusedRedirect(err); refused != nil {
+			return nil, &KaizenError{Message: refused.Error(), Status: refused.status} // wraps nothing
+		}
 		return nil, fmt.Errorf("send request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -155,20 +202,24 @@ func (c *httpClient) post(ctx context.Context, path string, body interface{}) ([
 func (c *httpClient) setAPIKey(key string) {
 	c.mu.Lock()
 	c.apiKey = key
+	flights := c.tokens.reset()
 	c.mu.Unlock()
+	cancelAll(flights)
 }
 
 func (c *httpClient) setBaseURL(url string) {
 	c.mu.Lock()
 	c.baseURL = url
+	flights := c.tokens.reset()
 	c.mu.Unlock()
+	cancelAll(flights)
 }
 
 func (c *httpClient) snapshotConfig() (baseURL string, apiKey string) {
-	c.mu.RLock()
+	c.mu.Lock()
 	baseURL = c.baseURL
 	apiKey = c.apiKey
-	c.mu.RUnlock()
+	c.mu.Unlock()
 	return
 }
 

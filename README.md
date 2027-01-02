@@ -328,6 +328,73 @@ report, err = client.Akuma.ReplayPolicy(ctx, sourceID, &kaizen.AkumaPolicyReplay
   `UpdatePolicyTestCase`, `DeletePolicyTestCase` and `DeleteAllPolicyTestCases` do the rest.
 - Without an enabled check the state is `empty`, not `passed`.
 
+### Ask for one tenant
+
+`Ask` of a tenant handle runs on your server. One call mints a token for the tenant, asks the
+question, checks the proof in the reply and runs the SQL on your own database in a read-only
+transaction. It needs SDK v0.30.0, and a manual source with a `column_scope` tenant policy.
+`kai ticket` of the Kai CLI creates both from a schema dump.
+
+```go
+kai, err := kaizen.NewKai(client, kaizen.KaiConfig{
+    SourceID:   os.Getenv("KAIZEN_SOURCE_ID"),
+    Dialect:    kaizen.DialectPostgres,
+    DB:         db, // a *sql.DB
+    Timeout:    5 * time.Second,
+    RLSSetting: "app.current_tenant", // optional, when using PostgreSQL RLS
+})
+if err != nil { return nil, err }
+
+// Read sessionTenantID from the signed-in session, never from the request.
+tenant, err := kai.Tenant(sessionTenantID)
+if err != nil { return nil, err }
+answer, err := tenant.Ask(ctx, "Which of our open invoices are more than 30 days overdue? Show id, due date, and amount ordered by due date.")
+if err != nil { return nil, err }
+switch answer.Status {
+case kaizen.KaiStatusCompleted:
+    return answer.Completed.Rows, nil
+case kaizen.KaiStatusAbstained, kaizen.KaiStatusRejected, kaizen.KaiStatusNeedsClarification:
+    return nil, fmt.Errorf("kai: %s", answer.Status)
+default:
+    return nil, fmt.Errorf("kai: unknown status %q", answer.Status)
+}
+```
+
+| Status | What happened |
+| --- | --- |
+| `KaiStatusCompleted` | The SQL ran. `Completed` has `Rows`, `RowCount`, `RowCap`, `Truncation`, `Truncated`, `SQL` and `ScopeSummary`, as described in the next section. |
+| `KaiStatusAbstained` | Kaizen could not prove the SQL for this tenant. Nothing ran. `Abstained.Hint` is a sentence for a developer, not for your user. |
+| `KaiStatusRejected` | The API refused the question as it was sent. Nothing ran. `HTTPStatus`, `Code` and `Message` of `Rejected` say why. |
+| `KaiStatusNeedsClarification` | Kai asks which meaning you want. Nothing ran. `NeedsClarification.Answer(ctx, optionID)` sends the choice, as a second billed question. |
+
+The pointer that `Status` names is set, and every other one is nil. `KaiStatusNeedsClarification`
+needs two things: your call passes `kaizen.KaiAskOptions{Clarifications: kaizen.AkumaClarificationsStateless}`
+as the last argument of `Ask`, and the API you call has tenant clarifications turned on. When they
+are not turned on, a call that asks for them is rejected.
+
+- **What is sent.** Kaizen gets the question and the tenant ID. Its model provider gets both,
+  with the name of the tenant column and the names and column types of the tables that the
+  policy covers. The rows and your database credentials stay with you.
+- **Two timeouts.** `KaiConfig.Timeout` limits the statement on your database, five seconds by
+  default. `ClientConfig.Timeout` limits each request to Kaizen, 30 seconds by default. The context of a
+  call ends both. When it ends, a mint that other calls wait for goes on for them.
+- **Tokens** stay in the memory of the `Client`, and every `Kai` of that client shares them.
+  `TokenTTLSeconds` is their lifetime, from 60 to 3,600 and 300 by default. `TokenCacheSize` is how
+  many are kept, from 1 to 10,000 and 1,000 by default. A token that the API refuses is replaced once.
+- **Everything else is an error.** That is a failed request, a reply without a complete proof or a
+  redirect, which is not followed (both `INVALID_RESPONSE`), and an error of your own database,
+  which is passed on unchanged.
+  `TOKEN_MINT_BUSY` means that 256 mint requests of this client are still open, and
+  `TOKEN_LIFETIME` that a token was too close to its end to be sent.
+- `SetAPIKey` and `SetBaseURL` drop every token. A call that began before them returns
+  `CLIENT_RECONFIGURED`, unless its SQL is already running. That SQL finishes.
+
+A tenant handle does not support tokens with a time zone, so "today" is the day of your database
+session. The other rules of a source's reporting contract still apply, but its declaration
+that a column holds UTC has no effect without such a token. A `schema_per_tenant` policy,
+more than 1,000 rows, signed receipts and follow-ups are not supported either. Use the
+separate calls below for all of these.
+
 ### Run Kai behind your VPC
 
 Register a manual source with `kai schema export`, using `--dialect postgres`,
@@ -422,6 +489,38 @@ The SQL must have its own plain row limit, no surrounding space and no final
 semicolon. Do not run an `abstained` reply. Verification proves which rows a
 statement can read. It is not permission to run SQL that an end user typed. Keep
 a token with this capability on your server.
+
+`Guard` of a tenant handle makes these calls in one, with the `kai` from "Ask for one
+tenant". **Verification is not permission to run SQL that an end user typed.** The proof is
+about which rows a statement can read, not about its cost, its timing or its errors. It is
+also no defense when your application puts a statement together wrongly inside the tenant.
+
+```go
+// accountID is an int64 from your own session code.
+tenant, err := kai.Tenant(strconv.FormatInt(accountID, 10))
+if err != nil { return nil, err }
+report, err := tenant.Guard(ctx, fmt.Sprintf(
+    "SELECT o.id, o.total_cents FROM public.orders AS o WHERE o.account_id = %d ORDER BY o.id LIMIT 100", accountID))
+```
+
+- Pass one complete `SELECT` that your application wrote, with a `LIMIT` of at most 1,000 as
+  its last clause. The result has the statuses of `Ask` without `KaiStatusNeedsClarification`.
+- Write the tenant's value into the SQL as a literal. There are no bind parameters. PostgreSQL
+  accepts `'v'`, a bare integer or `'v'::uuid`. MySQL and MariaDB accept a bare integer, or
+  `CAST('v' AS BINARY)` for a text or UUID column.
+- Use fixed text and values that your code controls, such as names from an allowlist, numbers
+  and dates. Keep free text out. A `;` inside the statement is refused, also in a quoted
+  string, and so is a backslash on MySQL and MariaDB.
+- `Guard` sends the SQL to Kaizen and to no model. It needs the verification route, which the
+  hosted API does not have yet. A server with verification turned off gives
+  `VERIFY_NOT_ENABLED`.
+
+Each refusal below is a `*kaizen.RateLimitError` with the seconds to wait in `RetryAfter`:
+
+| HTTP | `Data["code"]` | Meaning |
+| --- | --- | --- |
+| 429 | `verify_daily_limit` | The daily verification allowance of the account is used up. It resets at 00:00 UTC |
+| 429 | none | A limit per minute was reached |
 
 **Export above 1,000 rows.** Mint the token with `ExportMaxRows`, set `MaxRows` and the
 row probe, and run the reply with `ExecuteVerifiedStream`. It gives the rows to your sink in batches.
@@ -837,3 +936,7 @@ if err != nil {
     }
 }
 ```
+
+From v0.30.0 on, a redirect is an error too: a `*KaizenError` with the status, and nothing of the
+reply. The SDK follows none, in any of its calls, so `BaseURL` must be the final address. The requests
+still go through `http.DefaultTransport`.

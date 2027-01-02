@@ -111,6 +111,8 @@ func singleStatement(text string) (string, bool) {
 //  7. The cap is counted by readVerified and boundRows, never written into the
 //     SQL. No more than RowBound.Cap rows are returned, and RowBound is the
 //     copy ExecuteVerifiedResult made before any I/O.
+//  8. Every connection of a pool comes from takeConn, also each one that follows a
+//     stale one, so the gate of a tenant handle stands before and after each.
 
 // ExecuteVerified runs the original tenant-scoped API reply on local PostgreSQL,
 // MySQL or MariaDB. The checker in the reply selects the database. Pass a
@@ -139,6 +141,13 @@ func (a *AkumaClient) ExecuteVerified(ctx context.Context, db SQLTxBeginner, rep
 // the row cap was reached. It never returns more than RowCap rows, and refuses a
 // reply whose cap is above 1,000: ExecuteVerifiedStream runs those.
 func (a *AkumaClient) ExecuteVerifiedResult(ctx context.Context, db SQLTxBeginner, reply *AkumaInteractiveQueryResponse, opts VerifiedRunOptions) (*VerifiedResult, error) {
+	return executeVerifiedResult(ctx, db, reply, opts, nil)
+}
+
+// executeVerifiedResult is ExecuteVerifiedResult with a gate for takeConn. The gate
+// is no option: a function there would end the conversion and the comparison of the
+// option structs.
+func executeVerifiedResult(ctx context.Context, db SQLTxBeginner, reply *AkumaInteractiveQueryResponse, opts VerifiedRunOptions, gate func() error) (*VerifiedResult, error) {
 	// The caller keeps the reply and can change it while the query runs, so the
 	// bound is copied here and only the copy is checked and used.
 	var bound *AkumaRowBound
@@ -146,7 +155,7 @@ func (a *AkumaClient) ExecuteVerifiedResult(ctx context.Context, db SQLTxBeginne
 		copied := *reply.RowBound
 		bound = &copied
 	}
-	rows, err := runVerified(ctx, db, reply, bound, opts)
+	rows, err := runVerified(ctx, db, reply, bound, opts, gate)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +272,28 @@ func checkVerified(db SQLTxBeginner, reply *AkumaInteractiveQueryResponse, bound
 	return verifiedPlan{sql: sqlText, mysql: checker.mysql, timezone: timezone, opts: opts}, nil
 }
 
-func runVerified(ctx context.Context, db SQLTxBeginner, reply *AkumaInteractiveQueryResponse, bound *AkumaRowBound, opts VerifiedRunOptions) ([]map[string]any, error) {
+// takeConn is the one place where the runner takes a connection from a pool. A gate
+// that returns an error ends the run there: before the pool is asked, in place of the
+// pool's own error, and after the pool gave a connection, which goes back with
+// nothing sent on it. gate is nil for the exported functions.
+func takeConn(ctx context.Context, pool SQLConnProvider, gate func() error) (*sql.Conn, error) {
+	if gate == nil {
+		return pool.Conn(ctx)
+	}
+	if err := gate(); err != nil {
+		return nil, err
+	}
+	conn, err := pool.Conn(ctx)
+	if refused := gate(); refused != nil {
+		if err == nil {
+			_ = conn.Close()
+		}
+		return nil, refused
+	}
+	return conn, err
+}
+
+func runVerified(ctx context.Context, db SQLTxBeginner, reply *AkumaInteractiveQueryResponse, bound *AkumaRowBound, opts VerifiedRunOptions, gate func() error) ([]map[string]any, error) {
 	if bound != nil && bound.Cap > akumaDefaultRowCap {
 		return nil, &KaizenError{Message: fmt.Sprintf("this runner reads at most %d rows and the reply's cap is %d. Use ExecuteVerifiedStream.", akumaDefaultRowCap, bound.Cap), Code: "INVALID_REQUEST"}
 	}
@@ -279,7 +309,7 @@ func runVerified(ctx context.Context, db SQLTxBeginner, reply *AkumaInteractiveQ
 			if !ok {
 				return nil, &KaizenError{Message: "a MySQL reply requires *sql.DB, *sql.Conn or a type that also implements SQLConnProvider", Code: "INVALID_REQUEST"}
 			}
-			if conn, err = provider.Conn(ctx); err != nil {
+			if conn, err = takeConn(ctx, provider, gate); err != nil {
 				return nil, err
 			}
 			defer conn.Close()
@@ -294,7 +324,7 @@ func runVerified(ctx context.Context, db SQLTxBeginner, reply *AkumaInteractiveQ
 		return rows, nil
 	}
 
-	return executeVerifiedPostgres(ctx, db, plan, bound)
+	return executeVerifiedPostgres(ctx, db, plan, bound, gate)
 }
 
 // rowShape names a result's columns and builds one map per row.

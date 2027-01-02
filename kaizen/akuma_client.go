@@ -72,6 +72,12 @@ func (c *AkumaClient) VerifyTenantSQL(ctx context.Context, req *AkumaVerifyTenan
 	if err != nil {
 		return nil, err
 	}
+	return req.parseReply(data)
+}
+
+// parseReply parses the reply to this request and refuses a completed one that is
+// not for it.
+func (req *AkumaVerifyTenantSQLRequest) parseReply(data []byte) (*AkumaInteractiveQueryResponse, error) {
 	reply, err := parseAkumaInteractiveResponse(data)
 	if err != nil {
 		return nil, err
@@ -1484,11 +1490,17 @@ func (c *AkumaClient) MintTenantToken(ctx context.Context, sourceID string, req 
 	if err != nil {
 		return nil, err
 	}
+	return req.parseReply(data)
+}
+
+// parseReply parses the reply to this request and refuses a token on other terms.
+func (req *AkumaTenantTokenRequest) parseReply(data []byte) (*AkumaTenantTokenResponse, error) {
 	var token AkumaTenantTokenResponse
 	members, _ := akumaRawMembers(data)
 	_, zoned := members["timezone"]
+	_, exports := members["exportMaxRows"]
 	if !akumaUnmarshalExact(data, &token) || !strings.HasPrefix(token.Token, "kzt_v1.") || akumaAnyBlank(token.SourceID, token.ExpiresAt) ||
-		token.PolicyRevision < 1 || token.ExportMaxRows != req.ExportMaxRows || (token.Mode != "column_scope" && token.Mode != "schema_per_tenant") ||
+		token.PolicyRevision < 1 || exports != (req.ExportMaxRows != 0) || token.ExportMaxRows != req.ExportMaxRows || (token.Mode != "column_scope" && token.Mode != "schema_per_tenant") ||
 		zoned != (req.Timezone != nil) || zoned && token.Timezone != *req.Timezone {
 		return nil, &KaizenError{Message: "invalid tenant token response", Code: "INVALID_RESPONSE"}
 	}
@@ -1556,6 +1568,98 @@ func (c *AkumaClient) ListUnansweredQuestions(ctx context.Context, sourceID stri
 		}
 	}
 	return nil, &KaizenError{Message: "invalid unanswered questions response", Code: "INVALID_RESPONSE"}
+}
+
+func akumaDecodeSuggestion(raw json.RawMessage) (AkumaSuggestion, bool) {
+	var s AkumaSuggestion
+	fields, ok := akumaRawMembers(raw)
+	return s, ok && akumaDecodeExact(fields, map[string]interface{}{
+		"reason": &s.Reason, "schema": &s.Schema, "table": &s.Table, "column": &s.Column, "events": &s.Events,
+		"lastSeenDay": &s.LastSeenDay, "action": &s.Action, "detail": &s.Detail,
+	}) && s.Events >= 1 && !akumaAnyBlank(s.Reason, s.Schema, s.Table, s.LastSeenDay, s.Action)
+}
+
+func akumaDecodeReasonTotal(raw json.RawMessage) (AkumaReasonTotal, bool) {
+	var total AkumaReasonTotal
+	fields, ok := akumaRawMembers(raw)
+	return total, ok && akumaDecodeExact(fields, map[string]interface{}{"reason": &total.Reason, "events": &total.Events}) &&
+		total.Events >= 1 && !akumaAnyBlank(total.Reason)
+}
+
+// ListSuggestions returns what tenant queries were refused on or filtered on, with what
+// to do about it now. Pass nil for the default number of days.
+func (c *AkumaClient) ListSuggestions(ctx context.Context, sourceID string, req *AkumaListSuggestionsRequest) (*AkumaSuggestionsResponse, error) {
+	path, err := akumaTenantPath(sourceID, "suggestions")
+	if err != nil {
+		return nil, err
+	}
+	days := 0
+	if req != nil && req.Days != nil {
+		if days = *req.Days; days < 1 || days > 30 {
+			return nil, &KaizenError{Message: "invalid suggestions filters", Code: "INVALID_REQUEST"}
+		}
+		path += "?days=" + strconv.Itoa(days)
+	}
+	data, err := c.http.get(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	var result AkumaSuggestionsResponse
+	fields, ok := akumaRawMembers(data)
+	if ok && akumaDecodeExact(fields, map[string]interface{}{
+		"sourceId": &result.SourceID, "days": &result.Days, "since": &result.Since,
+		"subjectsSuppressed": &result.SubjectsSuppressed, "truncated": &result.Truncated,
+	}) && !akumaAnyBlank(result.SourceID, result.Since) && result.Days >= 1 && result.Days <= 30 && (days == 0 || result.Days == days) {
+		var signals, totals bool
+		result.Signals, signals = akumaDecodeArray(fields["signals"], akumaDecodeSuggestion)
+		result.ReasonTotals, totals = akumaDecodeArray(fields["reasonTotals"], akumaDecodeReasonTotal)
+		if signals && totals && result.Signals != nil && result.ReasonTotals != nil && !(result.SubjectsSuppressed && len(result.Signals) != 0) {
+			return &result, nil
+		}
+	}
+	return nil, &KaizenError{Message: "invalid suggestions response", Code: "INVALID_RESPONSE"}
+}
+
+func akumaDecodeName(raw json.RawMessage) (name string, ok bool) {
+	return name, !akumaRawNull(raw) && json.Unmarshal(raw, &name) == nil && !akumaAnyBlank(name)
+}
+
+func akumaDecodeInventoryTable(raw json.RawMessage) (AkumaInventoryTable, bool) {
+	var table AkumaInventoryTable
+	fields, ok := akumaRawMembers(raw)
+	if !ok || !akumaDecodeExact(fields, map[string]interface{}{"name": &table.Name}) || akumaAnyBlank(table.Name) {
+		return table, false
+	}
+	if served, sent := fields["servedAs"]; sent {
+		if table.ServedAs, ok = akumaDecodeName(served); !ok {
+			return table, false
+		}
+	}
+	table.Columns, ok = akumaDecodeArray(fields["columns"], akumaDecodeName)
+	return table, ok && table.Columns != nil
+}
+
+// GetSchemaInventory returns the names of a source's stored tables and columns. The API
+// reads what is stored and opens no connection to the database.
+func (c *AkumaClient) GetSchemaInventory(ctx context.Context, sourceID string) (*AkumaSchemaInventory, error) {
+	path, err := akumaTenantPath(sourceID, "schema-inventory")
+	if err != nil {
+		return nil, err
+	}
+	data, err := c.http.get(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	var result AkumaSchemaInventory
+	fields, ok := akumaRawMembers(data)
+	if ok && akumaDecodeExact(fields, map[string]interface{}{
+		"sourceId": &result.SourceID, "dialect": &result.Dialect, "schemaRevision": &result.SchemaRevision,
+	}) && !akumaAnyBlank(result.SourceID, string(result.Dialect)) && result.SchemaRevision >= 0 {
+		if result.Tables, ok = akumaDecodeArray(fields["tables"], akumaDecodeInventoryTable); ok && result.Tables != nil {
+			return &result, nil
+		}
+	}
+	return nil, &KaizenError{Message: "invalid schema inventory response", Code: "INVALID_RESPONSE"}
 }
 
 func akumaDecodeTenantScope(raw json.RawMessage) (*AkumaTenantScopeReceipt, bool) {
@@ -2131,7 +2235,11 @@ func (c *AkumaClient) Explain(ctx context.Context, sql string) (*AkumaExplainRes
 	return &resp, nil
 }
 
-// SetSchema persists a manual schema source used by Akuma query generation.
+// SetSchema persists a manual schema source used by Akuma query generation. To replace
+// the schema of a source that has a tenant policy, set ExpectedTenantPolicyRevision, and
+// TenantPolicy when the policy changes with it. An error with an HTTP status from 400 to
+// 499 means that nothing was written. After any other error the outcome is unknown: read
+// the policy again before you repeat the request.
 func (c *AkumaClient) SetSchema(ctx context.Context, req *AkumaSchemaRequest) (*AkumaSchemaResponse, error) {
 	data, err := c.http.post(ctx, "/v1/akuma/schema", req)
 	if err != nil {

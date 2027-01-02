@@ -44,11 +44,11 @@ type postgresRun struct {
 	begun bool // a transaction was open
 }
 
-func executeVerifiedPostgres(ctx context.Context, db SQLTxBeginner, plan verifiedPlan, bound *AkumaRowBound) ([]map[string]any, error) {
+func executeVerifiedPostgres(ctx context.Context, db SQLTxBeginner, plan verifiedPlan, bound *AkumaRowBound, gate func() error) ([]map[string]any, error) {
 	r := &postgresRun{verifiedPlan: plan, bound: bound}
 	switch db := db.(type) {
 	case *sql.DB:
-		return r.onPool(ctx, db)
+		return r.onPool(ctx, db, gate)
 	case *sql.Conn:
 		return r.onConn(ctx, db, false)
 	}
@@ -65,7 +65,7 @@ func executeVerifiedPostgres(ctx context.Context, db SQLTxBeginner, plan verifie
 	if !ok {
 		return nil, &KaizenError{Message: "a time zone reply requires *sql.DB, *sql.Conn or a type that also implements SQLConnProvider", Code: "INVALID_REQUEST"}
 	}
-	conn, err := provider.Conn(ctx)
+	conn, err := takeConn(ctx, provider, gate)
 	if err != nil {
 		return nil, err
 	}
@@ -78,9 +78,9 @@ func readOnly() *sql.TxOptions { return &sql.TxOptions{ReadOnly: true} }
 // onPool takes one connection from db, so that the runner can close it.
 // Unlike db.BeginTx, a *sql.Conn does not move on from a connection that the
 // server has closed, so this does: past every idle one, to a new one.
-func (r *postgresRun) onPool(ctx context.Context, db *sql.DB) ([]map[string]any, error) {
+func (r *postgresRun) onPool(ctx context.Context, db *sql.DB, gate func() error) ([]map[string]any, error) {
 	for stale := max(2, db.Stats().Idle); ; stale-- {
-		conn, err := db.Conn(ctx)
+		conn, err := takeConn(ctx, db, gate)
 		if err != nil {
 			return nil, err
 		}
